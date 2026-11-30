@@ -74,9 +74,13 @@ def _mock_conn(
             order.append("index_query")
             idx = (existing_indexes or {}).get(params["t"], set())
             return [(i,) for i in idx]
-        if sql.startswith("UPDATE entities"):
+        if sql.startswith("UPDATE entities SET slug"):
             # Reclamo de la fila system_default histórica (ADR-012-001)
             order.append("claim_system_default")
+            return []
+        if sql.startswith("UPDATE entities SET origin"):
+            # Sello de gobernanza origin/can_register (ADR-012-A-001 #127)
+            order.append("seal_entity")
             return []
         if sql.startswith("INSERT INTO entities"):
             order.append("insert_entity")
@@ -237,7 +241,7 @@ async def test_ensure_indexes_esquema_completo_no_emite_ningun_create():
 
 async def test_ensure_relational_schema_orden_completo(monkeypatch, tmp_path):
     """
-    enums -> create_all (misma tx) -> alter_value+commit por valor -> col_query por tabla -> index_query por tabla + create_index -> commit final -> reclamo legacy + INSERT de system_default (ADR-012-001: fichero ausente, sin declaradas).
+    enums -> create_all (misma tx) -> alter_value+commit por valor -> col_query por tabla -> index_query por tabla + create_index -> commit final -> reclamo legacy + INSERT de system_default + sello de gobernanza (ADR-012-001: fichero ausente, sin declaradas; sello en ADR-012-A-001 #127).
     """
     # Hermetic: el YAML apunta a un fichero inexistente (determinista en cualquier máquina).
     monkeypatch.setenv("ENTITIES_FILE", str(tmp_path / "entities_inexistente.yaml"))
@@ -257,7 +261,8 @@ async def test_ensure_relational_schema_orden_completo(monkeypatch, tmp_path):
         + ["commit"]  # el commit explícito que cierra el tx de columnas + índices
         # ADR-012-001 #112: tx propia de entidades — reclamo de la fila legacy
         # + INSERT IF NOT EXISTS del system_default implícito (sin declaradas)
-        + ["claim_system_default", "insert_entity"]
+        # [ADR-012-A-001] #127: + sello de gobernanza del único slug garantizado
+        + ["claim_system_default", "insert_entity", "seal_entity"]
     )
     assert order == expected
     # create_all va con checkfirst (default) sobre el metadata de los modelos
@@ -281,7 +286,8 @@ async def test_ensure_relational_schema_segunda_corrida_no_cambia_el_contrato(mo
         + ["col_query"] * len(Base.metadata.sorted_tables)
         + _expected_index_tokens()
         + ["commit"]  # cierra el tx de los ALTER TABLE + CREATE INDEX
-        + ["claim_system_default", "insert_entity"]  # ADR-012-001: entidades
+        # ADR-012-001: entidades; el sello de gobernanza es el cierre del #127
+        + ["claim_system_default", "insert_entity", "seal_entity"]
     )
     assert order == one_run * 2
 
