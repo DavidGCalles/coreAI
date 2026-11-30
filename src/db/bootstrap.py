@@ -31,6 +31,11 @@ Pasos, todos idempotentes:
    YAML se valida ANTES de tocar la BD: malformado = fallo DETERMINISTA de
    arranque (EntitiesProvisionError, sin backoff); ausente o vacío =
    arranque normal con solo system_default.
+   Sello de gobernanza (ADR-012-A-001 #127): por cada slug garantizado, un
+   UPDATE idempotente de origin='yaml' + can_register según el YAML — sella
+   las filas históricas, RECLAMA el slug runtime que el YAML gana después
+   (precedencia raíz, patrón D5 del #112) y re-sincroniza el flag si el YAML
+   cambia. Solo gobernanza: label/role de filas existentes no se re-escriben.
 
 Los SQLEnum(..., create_type=False) de models.py exigen que los tipos enum
 existan ANTES del create_all, así que enums y create_all van en una única
@@ -49,6 +54,8 @@ from src.db.database import Base, engine
 import src.db.models  # noqa: F401 — registra las tablas en Base.metadata
 from src.db.entities_config import (
     DECLARED_ROLE,
+    ORIGIN_YAML,
+    SYSTEM_DEFAULT_CAN_REGISTER,
     SYSTEM_DEFAULT_METADATA,
     SYSTEM_DEFAULT_ROLE,
     SYSTEM_DEFAULT_SLUG,
@@ -210,6 +217,24 @@ async def ensure_entities(conn: AsyncConnection, declarations: list[EntityDeclar
     siempre. Esta única UPDATE es idempotente y circunscrita: solo toca
     filas role='system_default' con slug NULL y solo si ninguna fila ha
     reclamado aún el slug.
+
+    [ADR-012-A-001] #127 — gobernanza del registro runtime (D8 del addendum,
+    revisado por David el 30 nov: system_default nace ABIERTO):
+    - Los INSERT viajan ya sellados: origin='yaml' y can_register según el
+      YAML (ausente = false; system_default ABIERTO por defecto, revocable
+      declarándolo — sin eso, una instalación limpia sin YAML se queda sin
+      registrador y el registro runtime nacería inhabilitado).
+    - Sello de gobernanza por slug garantizado: UPDATE ... WHERE
+      (origin IS DISTINCT FROM 'yaml' OR can_register IS DISTINCT FROM
+      :flag). El mismo statement hace tres cosas: sella origin en filas
+      históricas, RECLAMA el slug runtime que el YAML gana después
+      (precedencia raíz, mismo UUID — patrón D5 del #112) y re-sincroniza
+      el flag si el YAML cambia (raíz de confianza). IS DISTINCT FROM trata
+      NULL como distinto: la historia queda cubierta sin migración.
+    - Solo gobernanza: label y role de filas existentes JAMÁS se re-escriben
+      (presentación aditiva del #112 intacta) y las filas no garantizadas
+      por el arranque no se tocan (una runtime no declarada conserva su
+      procedencia).
     """
     await conn.execute(
         text(
@@ -220,24 +245,58 @@ async def ensure_entities(conn: AsyncConnection, declarations: list[EntityDeclar
         {"slug": SYSTEM_DEFAULT_SLUG, "role": SYSTEM_DEFAULT_ROLE},
     )
     # system_default implícito primero (lo declare o no el YAML), declaradas
-    # en el orden del fichero para logs deterministas.
+    # en el orden del fichero para logs deterministas. La declaración de
+    # system_default NO es una fila aparte: su entrada del YAML solo decide
+    # el valor de la llave de gobernanza del implícito ([ADR-012-A-001] #127).
+    system_default_can_register = SYSTEM_DEFAULT_CAN_REGISTER
+    declared: list[EntityDeclaration] = []
+    for d in declarations:
+        if d.id == SYSTEM_DEFAULT_SLUG:
+            system_default_can_register = d.can_register
+        else:
+            declared.append(d)
     rows = [
         {
             "slug": SYSTEM_DEFAULT_SLUG,
             "role": SYSTEM_DEFAULT_ROLE,
             "label": None,
             "metadata_payload": dict(SYSTEM_DEFAULT_METADATA),
+            "origin": ORIGIN_YAML,
+            "can_register": system_default_can_register,
         },
     ]
     rows.extend(
-        {"slug": d.id, "role": DECLARED_ROLE, "label": d.label, "metadata_payload": {}}
-        for d in declarations
+        {
+            "slug": d.id,
+            "role": DECLARED_ROLE,
+            "label": d.label,
+            "metadata_payload": {},
+            "origin": ORIGIN_YAML,
+            "can_register": d.can_register,
+        }
+        for d in declared
     )
     for row in rows:
         stmt = pg_insert(Base.metadata.tables["entities"]).values(**row)
         stmt = stmt.on_conflict_do_nothing(index_elements=["slug"])
         await conn.execute(stmt)
         logger.info("Entidad garantizada (si ausente): %s", row["slug"])
+    # Sello de gobernanza ([ADR-012-A-001] #127): por cada slug garantizado,
+    # la fila refleja al YAML — cubre el INSERT que rebotó por conflicto
+    # (filas históricas y runtime) y deja intacto todo lo no garantizado.
+    for row in rows:
+        await conn.execute(
+            text(
+                "UPDATE entities SET origin = :origin, can_register = :flag "
+                "WHERE slug = :slug "
+                "AND (origin IS DISTINCT FROM :origin OR can_register IS DISTINCT FROM :flag)"
+            ),
+            {"origin": ORIGIN_YAML, "flag": row["can_register"], "slug": row["slug"]},
+        )
+        logger.info(
+            "Gobernanza sellada: %s (origin=%s, can_register=%s)",
+            row["slug"], ORIGIN_YAML, row["can_register"],
+        )
 
 
 async def ensure_relational_schema() -> None:
@@ -255,8 +314,9 @@ async def ensure_relational_schema() -> None:
        y CREATE INDEX IF NOT EXISTS derivado de pg_indexes, en la misma tx,
        cerrada con commit explícito;
     4. INSERT ... ON CONFLICT (slug) DO NOTHING de las entidades del YAML +
-       system_default implícito (con reclamo de la fila legacy), en tx propia:
-       la tabla y su índice único ya existen cuando corre.
+       system_default implícito (con reclamo de la fila legacy) y sello de
+       gobernanza origin/can_register ([ADR-012-A-001] #127), en tx propia:
+       la tabla, sus columnas y su índice único ya existen cuando corre.
     """
     declarations = load_entity_declarations(config_manager.get_entities_file_path())
     async with engine.begin() as conn:
@@ -269,9 +329,11 @@ async def ensure_relational_schema() -> None:
         await conn.commit()
     async with engine.begin() as conn:
         await ensure_entities(conn, declarations)
+    declaradas_fila = [d for d in declarations if d.id != SYSTEM_DEFAULT_SLUG]
     logger.info(
         "Esquema relacional garantizado: enums + tablas + valores + columnas + índices "
-        "+ %d entidades (%d declaradas en el YAML), idempotente (ADR-011 / ADR-012-001)",
-        len(declarations) + 1,
-        len(declarations),
+        "+ %d entidades garantizadas (%d declaradas en el YAML + system_default "
+        "implícito), idempotente (ADR-011 / ADR-012-001 / ADR-012-A-001)",
+        len(declaradas_fila) + 1,
+        len(declaradas_fila),
     )
