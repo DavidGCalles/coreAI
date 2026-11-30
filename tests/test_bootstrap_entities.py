@@ -8,6 +8,14 @@ dirigido (aprobado por David, 25 nov) de la fila system_default histórica
 auto-vivificada. La tabla jamás se recorta: quitar una entidad del YAML no
 la borra (regla aditiva aplicada a filas del despliegue).
 
+[ADR-012-A-001] #127 (gobernanza del registro runtime, D8): el flag
+can_register viaja del YAML a la fila, la columna origin queda sellada a
+'yaml' en todo lo garantizado por el bootstrap y un slug runtime ganado por
+el YAML es RECLAMADO en el siguiente arranque (precedencia raíz, patrón D5
+del #112). system_default nace ABIERTO por defecto (decisión de David, 30
+nov: sin puerta, la instalación limpia se queda sin registrador) y se revoca
+declarándolo en el YAML.
+
 - Unitarios (sin BD): validación del loader (charset, duplicados,
   estructura, malformados) y SQL emitido por ensure_entities contra una
   conexión mockeada.
@@ -34,6 +42,8 @@ from sqlalchemy.dialects import postgresql
 from src.db.bootstrap import ensure_entities, ensure_relational_schema
 from src.db.entities_config import (
     DECLARED_ROLE,
+    ORIGIN_YAML,
+    SYSTEM_DEFAULT_CAN_REGISTER,
     SYSTEM_DEFAULT_ROLE,
     SYSTEM_DEFAULT_SLUG,
     EntitiesProvisionError,
@@ -191,6 +201,62 @@ def test_loader_el_error_lleva_fichero_y_razon(tmp_path):
     assert "charset" in str(exc_info.value)
 
 
+def test_loader_flag_can_register_ausente_es_false(tmp_path):
+    """D8: ausente = false (compat con YAMLs existentes)."""
+    path = tmp_path / "entities.yaml"
+    path.write_text("entities:\n  - id: coreai-worker\n", encoding="utf-8")
+    (decl,) = load_entity_declarations(str(path))
+    assert decl.can_register is False
+
+
+def test_loader_flag_can_register_presente_se_carga(tmp_path):
+    path = tmp_path / "entities.yaml"
+    path.write_text(
+        "entities:\n"
+        "  - id: coreai-worker\n    can_register: true\n"
+        "  - id: coreai-cron\n    can_register: false\n",
+        encoding="utf-8",
+    )
+    decls = load_entity_declarations(str(path))
+    assert [d.can_register for d in decls] == [True, False]
+
+
+def test_loader_can_register_no_booleano_es_malformado(tmp_path):
+    path = tmp_path / "entities.yaml"
+    for malformed in [
+        "entities:\n  - id: coreai-worker\n    can_register: 42\n",
+        "entities:\n  - id: coreai-worker\n    can_register: 'true'\n",
+    ]:
+        path.write_text(malformed, encoding="utf-8")
+        with pytest.raises(EntitiesProvisionError, match="booleano"):
+            load_entity_declarations(str(path))
+
+
+def test_loader_system_default_declarado_solo_para_la_llave(tmp_path):
+    """#127: la entrada de system_default existe para REVOCAR (o confirmar) la
+    puerta; es una declaración como cualquier otra — ensure_entities la
+    consume como valor del implícito, nunca como fila aparte."""
+    from src.db.entities_config import EntityDeclaration
+
+    path = tmp_path / "entities.yaml"
+    path.write_text(
+        "entities:\n  - id: system_default\n    can_register: false\n",
+        encoding="utf-8",
+    )
+    decls = load_entity_declarations(str(path))
+    assert decls == [EntityDeclaration(id="system_default", label=None, can_register=False)]
+
+
+def test_loader_system_default_con_label_es_malformado(tmp_path):
+    path = tmp_path / "entities.yaml"
+    path.write_text(
+        "entities:\n  - id: system_default\n    label: la puerta\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(EntitiesProvisionError, match="solo admite can_register"):
+        load_entity_declarations(str(path))
+
+
 # ---------------------------------------------------------------------------
 # Unitarios de ensure_entities (SQL emitido contra conn mockeada)
 # ---------------------------------------------------------------------------
@@ -210,7 +276,7 @@ async def test_ensure_entities_clama_la_fila_legacy_e_inserta_en_orden():
 
     # Reclamo primero (la fila legacy de system_default existe antes que nada
     # más), luego system_default implícito, luego las declaradas en orden.
-    assert order[0].startswith("UPDATE entities")
+    assert order[0].startswith("UPDATE entities SET slug")
     # Los binds JAMÁS aparecen como :param en el SQL compilado (el dialecto
     # los reescribe a pyformat/format): se verifica como bound params.
     first_params = conn.execute.await_args_list[0].args[1]
@@ -219,7 +285,12 @@ async def test_ensure_entities_clama_la_fila_legacy_e_inserta_en_orden():
     assert "ON CONFLICT (slug) DO NOTHING" in order[1]
     assert order[2].startswith("INSERT INTO entities")
     assert order[3].startswith("INSERT INTO entities")
-    assert len(order) == 4
+    # [ADR-012-A-001] #127: tras los INSERT, el sello de gobernanza por cada
+    # slug garantizado (system_default + dos declaradas), en el mismo orden.
+    assert order[4].startswith("UPDATE entities SET origin")
+    assert order[5].startswith("UPDATE entities SET origin")
+    assert order[6].startswith("UPDATE entities SET origin")
+    assert len(order) == 7
 
     # El reclamo está circunscrito: solo filas role='system_default' sin slug
     # y solo si ninguna ha reclamado aún.
@@ -243,18 +314,61 @@ async def test_ensure_entities_roles_correctos_por_tipo_de_entidad():
     ]
     assert compiled_params[0]["slug"] == SYSTEM_DEFAULT_SLUG
     assert compiled_params[0]["role"] == SYSTEM_DEFAULT_ROLE
+    # [ADR-012-A-001] #127: los INSERT viajan sellados — origin='yaml' y el
+    # flag según el YAML (system_default ABIERTO por defecto, D8 revisado).
+    assert compiled_params[0]["origin"] == ORIGIN_YAML
+    assert compiled_params[0]["can_register"] is SYSTEM_DEFAULT_CAN_REGISTER
     assert compiled_params[1]["slug"] == "coreai-worker"
     assert compiled_params[1]["role"] == DECLARED_ROLE
+    assert compiled_params[1]["origin"] == ORIGIN_YAML
+    assert compiled_params[1]["can_register"] is False
 
 
 async def test_ensure_entities_sin_declaraciones_inserta_solo_system_default():
     conn = _mock_conn([])
     await ensure_entities(conn, [])
     stmts = [c.args[0] for c in conn.execute.await_args_list]
-    assert len(stmts) == 2  # reclamo + system_default implícito
-    for stmt in stmts[1:]:
-        compiled = str(stmt.compile(dialect=postgresql.dialect()))
-        assert "ON CONFLICT (slug) DO NOTHING" in compiled
+    assert len(stmts) == 3  # reclamo + system_default implícito + sello
+    compiled_insert = str(stmts[1].compile(dialect=postgresql.dialect()))
+    assert "ON CONFLICT (slug) DO NOTHING" in compiled_insert
+    compiled_seal = str(stmts[2].compile(dialect=postgresql.dialect()))
+    assert compiled_seal.startswith("UPDATE entities SET origin")
+    assert "IS DISTINCT FROM" in compiled_seal
+
+
+async def test_ensure_entities_system_default_declarado_revoca_y_no_duplica():
+    """[ADR-012-A-001] #127: la entrada de system_default NO es una fila
+    aparte — solo decide la llave del implícito (aquí: revocación) — y el
+    sello re-sincroniza el flag declarado por slug (raíz de confianza)."""
+    from src.db.entities_config import EntityDeclaration
+
+    conn = _mock_conn([])
+    declarations = [
+        EntityDeclaration(id="system_default", label=None, can_register=False),
+        EntityDeclaration(id="coreai-worker", label=None, can_register=True),
+    ]
+    await ensure_entities(conn, declarations)
+
+    stmts = [c.args[0] for c in conn.execute.await_args_list]
+    compiled = [str(s.compile(dialect=postgresql.dialect())) for s in stmts]
+    inserts = [s for s, comp in zip(stmts, compiled) if comp.startswith("INSERT INTO entities")]
+    seals = [comp for comp in compiled if comp.startswith("UPDATE entities SET origin")]
+
+    assert len(inserts) == 2  # system_default + coreai-worker: sin doble INSERT
+    assert len(seals) == 2
+    implicito = inserts[0].compile(dialect=postgresql.dialect()).params
+    declarada = inserts[1].compile(dialect=postgresql.dialect()).params
+    assert implicito["slug"] == SYSTEM_DEFAULT_SLUG
+    assert implicito["can_register"] is False  # REVOCADA por el YAML
+    assert declarada["slug"] == "coreai-worker"
+    assert declarada["can_register"] is True
+    # El sello lleva el flag declarado por slug: el reclamo legacy va primero
+    # (también 2 args), los sellos quedan detrás con sus valores.
+    seal_params = [call.args[1] for call in conn.execute.await_args_list if len(call.args) == 2][1:]
+    assert seal_params == [
+        {"origin": ORIGIN_YAML, "flag": False, "slug": SYSTEM_DEFAULT_SLUG},
+        {"origin": ORIGIN_YAML, "flag": True, "slug": "coreai-worker"},
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -281,6 +395,18 @@ async def _slugs_presentes() -> dict[str, tuple]:
             )
         ).all()
     return {slug: (role, label, entity_id) for slug, role, label, entity_id in rows}
+
+
+async def _gobernanza_presente() -> dict[str, tuple]:
+    from src.db.database import engine
+
+    async with engine.connect() as conn:
+        rows = (
+            await conn.execute(
+                text("SELECT slug, origin, can_register, id FROM entities WHERE slug IS NOT NULL")
+            )
+        ).all()
+    return {slug: (origin, flag, entity_id) for slug, origin, flag, entity_id in rows}
 
 
 async def test_integracion_bd_limpia_con_dos_declaradas_y_idempotencia_exacta(
@@ -426,3 +552,128 @@ async def test_integracion_dos_arranques_no_duplican_jamas(monkeypatch, tmp_path
             await conn.execute(text("SELECT COUNT(*) FROM entities"))
         ).scalar()
     assert total == 2  # system_default + coreai-worker, ni uno más
+
+
+async def test_integracion_flag_presente_y_ausente_y_origen_sellado(monkeypatch, tmp_path):
+    """DoD #127: el flag viaja del YAML a la fila y origin queda sellado a
+    'yaml' en todo lo garantizado. system_default nace ABIERTO (D8 revisado,
+    David 30 nov): sin declararlo, la puerta de la instalación limpia funciona."""
+    yaml_content = (
+        "entities:\n"
+        "  - id: coreai-worker\n    can_register: true\n"
+        "  - id: coreai-cron\n"
+    )
+    _apuntar_entities_file(monkeypatch, tmp_path, yaml_content)
+
+    await _limpiar_entidades()
+    await ensure_relational_schema()
+
+    gob = await _gobernanza_presente()
+    assert set(gob) == {"system_default", "coreai-worker", "coreai-cron"}
+    assert gob["coreai-worker"][:2] == ("yaml", True)
+    assert gob["coreai-cron"][:2] == ("yaml", False)
+    assert gob["system_default"][:2] == ("yaml", True)  # puerta abierta por defecto
+
+    # Idempotencia del sello: re-garantizar no cambia nada.
+    await ensure_relational_schema()
+    assert (await _gobernanza_presente()) == gob
+
+
+async def test_integracion_system_default_revocado_por_el_yaml(monkeypatch, tmp_path):
+    """DoD #127: la entrada de system_default revoca la puerta implícita y
+    NO crea una fila aparte; idempotente en el segundo arranque."""
+    yaml_content = (
+        "entities:\n"
+        "  - id: system_default\n    can_register: false\n"
+        "  - id: coreai-worker\n"
+    )
+    _apuntar_entities_file(monkeypatch, tmp_path, yaml_content)
+
+    await _limpiar_entidades()
+    await ensure_relational_schema()
+
+    gob = await _gobernanza_presente()
+    assert gob["system_default"][:2] == ("yaml", False)  # revocada
+    assert gob["coreai-worker"][:2] == ("yaml", False)
+    assert len(gob) == 2  # la declaración de system_default NO es fila aparte
+
+    await ensure_relational_schema()
+    assert (await _gobernanza_presente()) == gob
+
+
+async def test_integracion_reclama_el_slug_runtime_ganado_por_el_yaml(monkeypatch, tmp_path):
+    """DoD #127 (precedencia raíz, patrón D5 del #112): una fila runtime
+    (la que mintará la tool del #128, aquí simulada con su discriminador)
+    cuyo slug gana el YAML es RECLAMADA en el siguiente arranque — mismo
+    UUID, origin='yaml', flag del YAML — y una runtime NO declarada queda
+    intacta."""
+    from src.db.database import AsyncSessionLocal
+    from src.repositories.relational import EntityRepository
+
+    _apuntar_entities_file(monkeypatch, tmp_path, "entities:\n  - id: coreai-worker\n")
+    await _limpiar_entidades()
+    await ensure_relational_schema()
+
+    async with AsyncSessionLocal() as session:
+        repo = EntityRepository(session)
+        runtime_ganada = await repo.create(
+            role="user", slug="nueva-identidad", origin="runtime", can_register=False
+        )
+        runtime_libre = await repo.create(
+            role="user", slug="otra-runtime", origin="runtime", can_register=False
+        )
+        await session.commit()
+        runtime_ganada_id = runtime_ganada.id
+        runtime_libre_id = runtime_libre.id
+
+    _apuntar_entities_file(
+        monkeypatch, tmp_path,
+        "entities:\n  - id: coreai-worker\n  - id: nueva-identidad\n    can_register: true\n",
+    )
+    await ensure_relational_schema()
+
+    gob = await _gobernanza_presente()
+    assert gob["nueva-identidad"] == ("yaml", True, runtime_ganada_id)  # MISMO UUID: reclamo
+    assert gob["otra-runtime"] == ("runtime", False, runtime_libre_id)  # no declarada: intacta
+
+
+async def test_integracion_el_yaml_cambia_el_flag_y_la_fila_lo_refleja(monkeypatch, tmp_path):
+    """Raíz de confianza (D8): quitar o poner el flag en el YAML se refleja
+    en la fila al siguiente arranque — el sello re-sincroniza SOLO
+    gobernanza (label sigue aditivo como en el #112)."""
+    _apuntar_entities_file(
+        monkeypatch, tmp_path, "entities:\n  - id: coreai-worker\n    can_register: true\n"
+    )
+    await _limpiar_entidades()
+    await ensure_relational_schema()
+    assert (await _gobernanza_presente())["coreai-worker"][1] is True
+
+    _apuntar_entities_file(monkeypatch, tmp_path, "entities:\n  - id: coreai-worker\n")
+    await ensure_relational_schema()
+    assert (await _gobernanza_presente())["coreai-worker"][1] is False
+
+
+async def test_integracion_fila_historica_sin_slug_queda_sin_sello(monkeypatch, tmp_path):
+    """El sello es circunscrito a los slugs garantizados: una fila histórica
+    sin slug (pre-#112, auto-vivificada) conserva origin NULL — la
+    procedencia no se inventa."""
+    from src.db.database import AsyncSessionLocal, engine
+    from src.repositories.relational import EntityRepository
+
+    _apuntar_entities_file(monkeypatch, tmp_path, "entities:\n  - id: coreai-worker\n")
+    await _limpiar_entidades()
+    await ensure_relational_schema()
+
+    async with AsyncSessionLocal() as session:
+        await EntityRepository(session).create(role="test_historia")
+        await session.commit()
+
+    await ensure_relational_schema()
+
+    async with engine.connect() as conn:
+        origin = (
+            await conn.execute(
+                text("SELECT origin FROM entities WHERE role = 'test_historia'")
+            )
+        ).scalar_one()
+    assert origin is None
