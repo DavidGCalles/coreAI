@@ -35,6 +35,23 @@ class Entity(Base):
     slug: Mapped[str | None] = mapped_column(String(64), nullable=True)
     # Etiqueta de presentación, opcional (vive en el YAML del despliegue).
     label: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    # [ADR-012-A-001] #127: discriminador de procedencia — 'yaml' sella todo
+    # lo que garantiza el bootstrap (sello idempotente en cada arranque);
+    # 'runtime' es exclusivo de las filas que minta la tool de registro
+    # (ADR-012-A-002 #128). Nullable por la regla aditiva (ADR-011): las
+    # filas históricas nacieron sin él — el sello reclama las garantizadas
+    # y las que nadie garantiza quedan NULL (la procedencia no se inventa).
+    origin: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    # [ADR-012-A-001] #127 (D8 del ADR-012-A): privilegio de registro runtime.
+    # Solo el YAML lo portea (raíz de confianza: cambiarlo ahí se refleja en
+    # la fila al siguiente arranque); las entidades runtime JAMÁS lo reciben
+    # (hojas delegadas) y system_default nace ABIERTO por defecto — la puerta
+    # de las instalaciones limpias — revocable declarándolo en el YAML
+    # (decisión de David, 30 nov). server_default false: el ALTER aditivo del
+    # bootstrap backfillea false en la historia (patrón retry_count, 4.4-001).
+    can_register: Mapped[bool | None] = mapped_column(
+        Boolean, nullable=True, default=False, server_default=text("false")
+    )
     
     created_at: Mapped[DateTime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 

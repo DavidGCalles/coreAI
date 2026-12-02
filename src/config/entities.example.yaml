@@ -1,4 +1,5 @@
 # Provisión declarativa de entidades — ADR-012-001 (#112).
+# Gobernanza del registro runtime — ADR-012-A-001 (#127).
 #
 # Este fichero es la REFERENCIA. El stack lee el montado por el compose en
 # /app/entities/entities.yaml (ruta configurable via ENTITIES_FILE, ver
@@ -9,14 +10,23 @@
 # Reglas del fichero:
 # - id: charset [a-z0-9_-], obligatorio, único, máx 64 caracteres.
 # - label: opcional (presentación), máx 255.
+# - can_register: opcional (bool, ausente = false). Privilegio de registro
+#   runtime (ADR-012-A, D8): solo los despachantes con el flag pueden mintar
+#   entidades via coreai_register_entity. Las entidades runtime JAMÁS lo
+#   heredan (hojas delegadas); el YAML es la raíz de confianza — cambiar el
+#   flag aquí se refleja en la fila al siguiente arranque.
+# - system_default es identidad IMPLÍCITA: el bootstrap la garantiza SIEMPRE
+#   y su entrada declarativa existe SOLO para gobernar can_register (label
+#   u otras claves = malformado). Nace ABIERTA por defecto (una instalación
+#   limpia sin YAML necesita un registrador; decisión de David, 30 nov) y se
+#   revoca con el ejemplo de abajo.
 # - Claves desconocidas o ids duplicados = malformado: error de arranque
 #   determinista (fichero y razón; nada de arranque a medias).
-# - system_default está garantizado SIEMPRE por el bootstrap: declararlo es
-#   innecesario, y la provisión jamás modifica lo ya presente.
 # - Quitar una entidad del fichero NO la borra de la BD (esquema aditivo):
 #   solo deja de garantizarse en despliegues limpios.
 #
-# Fichero ausente o vacío: arranque normal con solo system_default.
+# Fichero ausente o vacío: arranque normal con solo system_default — con la
+# puerta de registro ABIERTA, al no haber gobernanza declarada.
 #
 # El ejemplo declara identities del propio sustrato (sus lanes internos),
 # no personas: cada despliegue sustituye esto por las identities de su
@@ -26,3 +36,9 @@ entities:
     label: Lane worker — orquestación de fondo del sustrato
   - id: coreai-cron
     label: Lane cron — tareas periódicas del stack
+#
+# Despliegue endurecido: revocar la puerta implícita de registro runtime.
+# Descomenta para cerrarla (el bootstrap sella can_register=false en la fila
+# de system_default al siguiente arranque):
+#  - id: system_default
+#    can_register: false

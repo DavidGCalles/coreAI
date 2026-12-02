@@ -74,6 +74,7 @@ Mientras tanto, cada capability que aterriza añade registros sin identidad: la 
 *   Bad, porque sería la primera apertura síncrona de escritura en la frontera (hoy la única síncrona es read-only, ADR-005).
 *   Bad, porque el registro sin fricción de revisión degrada el veneno: `david1` se registra tan fácil como se vivificaría.
 *   Neutral, porque no se descarta para siempre: la abrirá un diff entre dos clientes reales que la necesiten, en su propio ADR.
+*   **Resuelto (2 dic 2026):** el disparador se sirvió y la Opción D se decidió en el «Addendum ADR-012-A» de este documento (Accepted): tool síncrona de registro gobernada `coreai_register_entity` (D7/D8/D9; issues #127–#129).
 
 ## Refinado (25-26 nov 2026, chat con David)
 
@@ -103,6 +104,49 @@ Mientras tanto, cada capability que aterriza añade registros sin identidad: la 
 - **La consecuencia negativa «registros históricos sin titularidad» quedó cerrada por D1:** `ensure_owners` corre en el arranque de worker y core-mcp, junto a `ensure_collections` — la regla de cierre es garantía de arranque (gemelo ensure_* del ADR-011), auditable en git.
 - **Lo que sigue SIN decidir este ADR:** catálogos abiertos, RBAC/permisos y la tool de registro runtime — cada uno abrirá su propio ADR consumiendo la identidad resuelta aquí.
 
+## Addendum ADR-012-A: Registro runtime de entidades
+
+**Status:** Accepted (2 dic 2026) — familia completada: ADR-012-A-001 (#127, PR #130), ADR-012-A-002 (#128, PR #132) y ADR-012-A-003 (#129, E2E register-then-use + docs, esta rama). Proposed 27 nov 2026 (issue #126); aterriza al repo con el merge único de la familia.
+
+### Context and Problem Statement
+
+La Opción D quedó en suspenso con disparador explícito: «la abrirá un diff entre dos clientes reales que la necesiten». El disparador está servido: el YAML de entidades (D2) es sólido como raíz declarativa, pero inmutable en la vida del despliegue y, siendo la única fuente de altas, cada identidad nueva exige tocar config y arranque. Los clientes del sustrato necesitan entidades cuyo ciclo de vida pertenece al cliente, no al despliegue, sin que eso degrade el veneno de la frontera ni la gobernanza.
+
+### Decision Outcome
+
+Las altas runtime llegan por una **tool síncrona `coreai_register_entity`** (D7), ejercida **solo por identidades del YAML con flag `can_register`** (D8), con **colisión de slug = fallo determinista con catálogo inline** (D9). El registro es INSERT en la misma tabla `entities` que `ensure_entities` puebla: la frontera (ADR-012-002) ya resuelve contra la tabla, no contra el YAML, así que la nueva entidad despacha inmediatamente sin tocar la frontera.
+
+- **D7 — Superficie: tool síncrona.** La regla de ADR-005 (única apertura síncrona = recall read-only) queda acotada a la memory layer: los handlers siguen siendo los únicos writers de memoria. `entities` es gobernanza de despliegue, no memoria; esta es la primera apertura síncrona de escritura y se declara excepción explícita y acotada. Read-your-writes: el caso de uso natural es register-then-use; por el lane worker habría ventana write-then-read donde la frontera rebotaría con veneno justo en el flujo más común. Coste deliberado: `tools/list` pasa de seis a siete (guardas `EXPECTED_TOOLS` y `test_dod_tools_list_exacta` actualizadas en la misma familia); contrato en el registry (ADR-006: sin contrato no hay tool).
+- **D8 — Gobernanza: flag `can_register` en el YAML.** Responde a la objeción central de la Opción D («el registro sin fricción de revisión degrada el veneno»). El registro no es self-service: exige despachante resuelto en frontera y flag en su definición YAML. El YAML sigue siendo la raíz de confianza; el runtime son hojas delegadas: las entidades runtime JAMÁS reciben el flag (no pueden registrar a su vez), el flag ausente vale `false` (compatibilidad con YAMLs existentes) y `system_default` nace con la puerta ABIERTA por defecto (decisión de David, 30 nov; revocable declarándola con `can_register: false`). El veneno se conserva íntegro: un slug erróneo solo existe si una identidad gobernada lo registra.
+- **D9 — Colisión: fallo determinista.** Slug ya presente (venga del YAML o del runtime) → error no recuperable con catálogo inline (estilo ADR-006). La precedencia del YAML sale gratis: el catálogo declarativo nunca puede ser pisado por una alta runtime. Borde inverso: un slug runtime que el YAML gana después es reclamado por `ensure_entities` en el siguiente arranque (patrón D5 del #112) — la raíz declarativa siempre prevalece.
+
+Columna discriminatoria aditiva `origin` (`yaml|runtime`) vía `ensure_columns` (ADR-011) para auditoría. La identidad del registrante viaja como argumento de tool (misma familia de decisión que el #113), no como campo de payload.
+
+### Positive Consequences
+
+*   El disparador de la Opción D queda servido sin abrir la puerta a la auto-vivificación: altas runtime gobernadas, veneno intacto.
+*   Read-your-writes: register-then-use funciona en una sola sesión de cliente.
+*   El YAML no degrada a histórico: es la fuente del privilegio de registro.
+
+### Negative Consequences
+
+*   Segunda apertura síncrona en la frontera: la superficie mutable síncrona crece; se declara excepción acotada a `entities`, no patrón replicable a la memory layer.
+*   `tools/list` 6→7: rompe a quien pinee la superficie exacta (guardas del repo actualizadas en la misma familia).
+*   El flag `can_register` es privilegio sin política: una identidad con flag puede registrar cualquier slug; el RBAC posterior lo consumirá.
+
+### Related
+
+*   ADR-005 — la excepción síncrona queda acotada: la memory layer sigue intocada.
+*   ADR-006 — contrato del registro; colisión con catálogo inline.
+*   ADR-011 — `origin` vía `ensure_columns`; arranque autónomo intacto.
+*   ADR-012 Opción D y «Post-implementación» — este addendum decidió el tercero de los «sin decidir».
+*   Issue #126 — texto original del addendum (Proposed, 27 nov 2026).
+
+### Familia
+
+- **[ADR-012-A-001]** Sustento de gobernanza (flag `can_register`, columna `origin`, precedencia en `ensure_entities`) — #127, completado 1 dic (PR #130).
+- **[ADR-012-A-002]** Contrato + tool `coreai_register_entity` (guardas 6→7) — #128, completado 2 dic (PR #132).
+- **[ADR-012-A-003]** E2E register-then-use + docs — #129, esta rama. **E2E 5/5 VERDE** en la VM de desarrollo (2 dic, streamable HTTP `http://localhost:8000/mcp`): alta con despachante con flag (`system_default`, puerta abierta), read-your-writes D7 (dispatch inmediato como la entidad nueva, `entity_id` resuelta igual), colisión D9 con catálogo inline, alta sin flag D8 rebotada, y punto escrito con `owner` = slug nuevo verificado por recall filtrado por `owner` (`hit.owner = e2e-a003-uno`). Script de referencia: `scratch/e2e_012_a_003.py` (gitignored, patrón de los #113/#115, pin `mcp==2.1.1`).
 ---
 
 # ISSUES
