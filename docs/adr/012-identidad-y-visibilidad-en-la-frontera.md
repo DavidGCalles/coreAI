@@ -146,7 +146,7 @@ Columna discriminatoria aditiva `origin` (`yaml|runtime`) vía `ensure_columns` 
 
 - **[ADR-012-A-001]** Sustento de gobernanza (flag `can_register`, columna `origin`, precedencia en `ensure_entities`) — #127, completado 1 dic (PR #130).
 - **[ADR-012-A-002]** Contrato + tool `coreai_register_entity` (guardas 6→7) — #128, completado 2 dic (PR #132).
-- **[ADR-012-A-003]** E2E register-then-use + docs — #129, esta rama.
+- **[ADR-012-A-003]** E2E register-then-use + docs — #129, esta rama. **E2E 5/5 VERDE** en la VM de desarrollo (2 dic, streamable HTTP `http://localhost:8000/mcp`): alta con despachante con flag (`system_default`, puerta abierta), read-your-writes D7 (dispatch inmediato como la entidad nueva, `entity_id` resuelta igual), colisión D9 con catálogo inline, alta sin flag D8 rebotada, y punto escrito con `owner` = slug nuevo verificado por recall filtrado por `owner` (`hit.owner = e2e-a003-uno`). Script de referencia: `scratch/e2e_012_a_003.py` (gitignored, patrón de los #113/#115, pin `mcp==2.1.1`).
 ---
 
 # ISSUES
