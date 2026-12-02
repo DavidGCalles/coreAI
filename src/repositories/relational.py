@@ -83,6 +83,30 @@ class EntityRepository(BaseRepository[Entity]):
         )
         return result.scalar_one_or_none()
 
+
+    async def get_by_slug(self, slug: str) -> Entity | None:
+        """
+        Entidad por slug — la resolución de la frontera (ADR-012-002, #113)
+        y la colisión del registro runtime (D9, ADR-012-A-002 #128) leen por
+        aquí: un solo sitio para leer el registro por su discriminador.
+        """
+        result = await self.session.execute(
+            select(Entity).where(Entity.slug == slug)
+        )
+        return result.scalar_one_or_none()
+
+    async def list_slugs(self) -> list[str]:
+        """
+        Catálogo inline de slugs registrados, ordenados: alimenta los
+        mensajes de veneno (frontera) y de colisión (registro runtime).
+        """
+        result = await self.session.execute(
+            select(Entity.slug)
+            .where(Entity.slug.is_not(None))
+            .order_by(Entity.slug.asc())
+        )
+        return [row[0] for row in result]
+
 class SessionRepository(BaseRepository[Session]):
     def __init__(self, session: AsyncSession):
         super().__init__(Session, session)
