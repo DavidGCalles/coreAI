@@ -3,11 +3,10 @@ import logging
 from mcp.types import Tool, CallToolRequestParams
 from pydantic import ValidationError
 
-from sqlalchemy import select
-
 from src.db.database import AsyncSessionLocal
 from src.db.entities_config import SYSTEM_DEFAULT_SLUG
-from src.db.models import Entity, TaskStatus
+from src.db.models import TaskStatus
+from src.mcp.identity import resolve_entity, format_unregistered_entity
 from src.repositories.relational import TaskRepository, SessionRepository
 from src.managers.task_manager import TaskManager
 from src.schemas.tasks import (
@@ -137,26 +136,6 @@ def _format_contract_violation(task_type, error: ValidationError) -> str:
         f"Corrige el task_payload para cumplir la esquema y reintenta el dispatch."
     )
 
-def _format_unregistered_entity(declared: str, valid_slugs: list[str]) -> str:
-    """
-    Error autónomo de la frontera de identidad (ADR-012-002, #113): el slug
-    declarado no vive en el registro del despliegue (ADR-012-001, el
-    oráculo). Veneno determinista — misma familia de fallo que la
-    validación de forma del ADR-006: reintentar el mismo argumento no sirve.
-    """
-    catalogo = ", ".join(valid_slugs) or "ninguna"
-    return (
-        f"La entidad declarada '{declared}' no está registrada en este "
-        f"despliegue. La identidad se gobierna en el despliegue (YAML "
-        f"montado + bootstrap, ADR-012-001): un slug declarado y no "
-        f"registrado es veneno determinista, no un fallo transitorio. "
-        f"La tarea NO se encoló: cero filas nuevas en tasks y ninguna sesión "
-        f"o entidad auto-vivificada para este intento. "
-        f"Entidades registradas: {catalogo}. "
-        f"Corrige el slug, declara la entidad en el fichero del despliegue, "
-        f"o despacha sin 'entity' (system_default implícito)."
-    )
-
 async def handle_task_tool(name: str, arguments: dict) -> dict:
     """Manejador específico para las herramientas de tareas."""
 
@@ -257,51 +236,46 @@ async def handle_task_tool(name: str, arguments: dict) -> dict:
                 # 2.1 Frontera de identidad (ADR-012-002, #113): la misma
                 #     frontera que valida la forma resuelve QUIÉN despacha,
                 #     contra el registro del despliegue (ADR-012-001, el
-                #     oráculo). El veneno (D4) aplica por igual a TODAS las
-                #     task types: la frontera es una sola.
+                #     oráculo). La frontera vive en src/mcp/identity.py y la
+                #     comparten todas las tools (D4: la frontera es una sola,
+                #     también con el registro runtime del ADR-012-A-002 #128).
+                #     El veneno aplica por igual a TODAS las task types.
                 declarada = (
                     request_data.entity if request_data.entity is not None
                     else SYSTEM_DEFAULT_SLUG
                 )
-                result = await session.execute(
-                    select(Entity).where(Entity.slug == declarada)
-                )
-                resolved_entity = result.scalar_one_or_none()
+                resolution = await resolve_entity(session, request_data.entity)
 
-                if resolved_entity is None:
-                    if request_data.entity is None:
-                        # system_default ausente NO es veneno: es fallo
-                        # estructural — el bootstrap del ADR-012-001
-                        # garantiza el implícito y aquí solo se llega con
-                        # un despliegue que no completó su provisión.
-                        logger.error(
-                            "Fallo estructural: '%s' ausente del registro y el "
-                            "bootstrap del ADR-012-001 lo garantiza",
-                            SYSTEM_DEFAULT_SLUG,
-                        )
-                        return {
-                            "content": [{
-                                "type": "text",
-                                "text": (
-                                    "Fallo estructural: la identidad implícita "
-                                    f"'{SYSTEM_DEFAULT_SLUG}' no está registrada. "
-                                    "El bootstrap la garantiza al arranque "
-                                    "(ADR-012-001): la provisión de entidades de "
-                                    "este nodo no se completó — revisa el despliegue."
-                                )
-                            }],
-                            "isError": True
-                        }
+                if resolution.structural:
+                    # system_default ausente NO es veneno: es fallo
+                    # estructural — el bootstrap del ADR-012-001 garantiza
+                    # el implícito y aquí solo se llega con un despliegue
+                    # que no completó su provisión.
+                    logger.error(
+                        "Fallo estructural: '%s' ausente del registro y el "
+                        "bootstrap del ADR-012-001 lo garantiza",
+                        SYSTEM_DEFAULT_SLUG,
+                    )
+                    return {
+                        "content": [{
+                            "type": "text",
+                            "text": (
+                                "Fallo estructural: la identidad implícita "
+                                f"'{SYSTEM_DEFAULT_SLUG}' no está registrada. "
+                                "El bootstrap la garantiza al arranque "
+                                "(ADR-012-001): la provisión de entidades de "
+                                "este nodo no se completó — revisa el despliegue."
+                            )
+                        }],
+                        "isError": True
+                    }
+
+                if resolution.unregistered_slug is not None:
                     # Caso 2 (D4, ADR-012-002): declarada y NO registrada →
                     # veneno determinista con catálogo inline (estilo
                     # ADR-006). Todo read-only: nada se encoló y la sesión
                     # efímera se cierra sin commit.
-                    catalog_result = await session.execute(
-                        select(Entity.slug)
-                        .where(Entity.slug.is_not(None))
-                        .order_by(Entity.slug.asc())
-                    )
-                    valid_slugs = [row[0] for row in catalog_result]
+                    valid_slugs = resolution.valid_slugs
                     logger.warning(
                         "Dispatch rechazado por entidad no registrada: %s (válidas: %s)",
                         request_data.entity, valid_slugs,
@@ -309,12 +283,14 @@ async def handle_task_tool(name: str, arguments: dict) -> dict:
                     return {
                         "content": [{
                             "type": "text",
-                            "text": _format_unregistered_entity(
+                            "text": format_unregistered_entity(
                                 request_data.entity, valid_slugs
                             )
                         }],
                         "isError": True
                     }
+
+                resolved_entity = resolution.entity
 
                 # 2.2 Frontera de actor (ADR-012-003, #114): free-string de
                 #     trazabilidad, resuelto aquí mismo. La forma (techo de

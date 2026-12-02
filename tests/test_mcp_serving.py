@@ -40,6 +40,7 @@ EXPECTED_TOOLS = {
     "coreai_retry_failed_task",
     "coreai_search_context",
     "coreai_search_image",
+    "coreai_register_entity",
 }
 
 TASK_ID = "2619b8c2-3f4a-4b1e-9c8d-111111111111"
@@ -136,7 +137,7 @@ async def test_tools_list_identico_por_ambos_transportes(http_server_url):
             # el cierre de los streams de memoria termina el driver run()
         # el task group espera a que run() vea el EOF
 
-    # Las 6 tools de la frontera (4 + superficie DLQ del 4.4-003, #105), por ambos transportes
+    # Las 7 tools de la frontera (4 de tasks + 2 de recall + registro runtime #128), por ambos transportes
     assert {t.name for t in http_listing.tools} == EXPECTED_TOOLS
     assert {t.name for t in stdio_listing.tools} == EXPECTED_TOOLS
 
