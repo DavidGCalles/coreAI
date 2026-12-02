@@ -15,7 +15,7 @@ Decisiones que estos tests defienden (26 oct):
 - Simetría de superficie: project, owner, top_k y umbral viajan igual en
   texto e imagen; sin filtro de tenant (identidad multi-tenant diferida).
 - La tool valida la forma en el borde, ANTES de abrir sesión.
-- DoD: tools/list son EXACTAMENTE las cuatro de tasks + las dos de recall.
+- DoD: tools/list son EXACTAMENTE las cuatro de tasks + las dos de recall + la de registro runtime (#128).
 
 Titularidad (ADR-012-005, #116):
 - Paridad retrocompatible: sin filtro de owner = comportamiento actual
@@ -49,6 +49,7 @@ from src.repositories.vector import IMAGE_COLLECTION
 from src.managers.memory_manager import HybridMemoryManager, MissingCollectionError
 from src.mcp.tools.recall_tools import get_recall_tools, handle_recall_tool
 from src.mcp.tools.task_tools import get_task_tools
+from src.mcp.tools.entity_tools import get_entity_tools
 
 def _data_uri_jpeg_real() -> str:
     """JPEG real generado con PIL — el mismo mínimo viable del contrato de
@@ -607,10 +608,14 @@ async def test_tool_no_gestionada_revierta():
 def test_dod_tools_list_exacta():
     """
     DoD del bloque: tools/list son EXACTAMENTE las cuatro de tasks + las dos
-    de recall. El feature creep de superficie se defiende por test, no se
-    asume por revisión (ADR-005: 'Tentación permanente').
+    de recall + la de registro runtime (#128). El feature creep de superficie
+    se defiende por test, no se asume por revisión (ADR-005: 'Tentación permanente').
     """
-    names = {tool.name for tool in get_task_tools()} | {tool.name for tool in get_recall_tools()}
+    names = (
+        {tool.name for tool in get_task_tools()}
+        | {tool.name for tool in get_recall_tools()}
+        | {tool.name for tool in get_entity_tools()}
+    )
     assert names == {
         "coreai_dispatch_task",
         "coreai_get_task",
@@ -618,6 +623,7 @@ def test_dod_tools_list_exacta():
         "coreai_retry_failed_task",
         "coreai_search_context",
         "coreai_search_image",
+        "coreai_register_entity",
     }
 
 
