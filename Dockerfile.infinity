@@ -1,6 +1,10 @@
 FROM michaelf34/infinity:latest-cpu
 
-RUN pip install --no-cache-dir sentencepiece protobuf "transformers==4.51.3" "tokenizers>=0.13.3"
+# optimum va sin pin como dependencia transitiva de infinity_emb y hoy resuelve
+# a 1.27.0, cuyo optimum.bettertransformer hace raise con transformers>=4.49 y
+# mata infinity_emb en el import (exit 1). Pin a 1.24.0, la versión verificada
+# en la imagen de dev. Ver issue #135.
+RUN pip install --no-cache-dir sentencepiece protobuf "transformers==4.51.3" "tokenizers>=0.13.3" "optimum==1.24.0"
 
 # 1. Configuración de Directorios
 WORKDIR /app
