@@ -17,7 +17,7 @@ implementar la lógica "por amor al arte después de un reintento".
 
 from pydantic import ValidationError
 
-from src.contracts.registry import ContractNotRegisteredError
+from src.contracts.registry import ContractNotRegisteredError, DocumentInboxError
 from src.workers.task_router import MemoryPointNotFoundError
 
 # Fallo determinista = no reintentable. Nota: en pydantic v2 ValidationError
@@ -38,6 +38,9 @@ FALLOS_DETERMINISTAS: tuple[type[Exception], ...] = (
     # ADR-009 (#89): point_id inexistente — la corrección re-orienta lo
     # almacenado, no fabrica puntos.
     MemoryPointNotFoundError,
+    # ADR-010-003 (#139): documento del inbox que no pasa la validación de
+    # frontera (hereda ValueError; se lista explícito por documentar la frontera).
+    DocumentInboxError,
 )
 
 
