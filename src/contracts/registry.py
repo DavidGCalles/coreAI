@@ -12,9 +12,10 @@ import base64
 import binascii
 import inspect
 import io
+from pathlib import Path
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from typing import Any
 
 from PIL import Image
@@ -247,6 +248,110 @@ DOCUMENT_ID_PATTERN = r"^[A-Za-z0-9_-]{1,128}$"
 DOCUMENT_EXT_PATTERN = r"^[A-Za-z0-9]{1,10}$"
 
 
+# --- Validación de documento en frontera (ADR-010-003, #139) ---
+#
+# Lección de #61 aplicada a documentos: el oráculo vive sobre el ARCHIVO del
+# volumen (data/inbox/, montado por ADR-010-001 #137), no sobre el payload —
+# el transporte MCP solo lleva la referencia. Lo que pasa el dispatch,
+# parsea: incumplir es fallo determinista, sin reintento.
+
+DOCUMENT_INBOX_DIR = Path("/data/inbox")  # convención fija (ADR-010-001): ./data:/data
+DOCUMENT_ALLOWED_EXTENSIONS = {".pdf", ".md", ".markdown", ".txt"}
+DOCUMENT_MAX_BYTES = 25 * 1024 * 1024  # 25 MB
+
+
+class DocumentInboxError(ValueError):
+    """Fallo determinista de frontera: el documento referenciado no pasa la
+    validación del inbox (ADR-010-003, #139). Hereda ValueError → ya es fallo
+    determinista en failure_classification (allí se lista explícito)."""
+
+
+def _validar_documento_inbox(
+    document_id: str, ext: str | None, inbox_dir: Path | None = None
+) -> tuple[str | None, str | None]:
+    """Oráculo del documento en frontera: resuelve el archivo en el inbox y
+    valida existencia, extensión permitida, tamaño máximo y magic bytes.
+
+    Devuelve (mensaje_de_error, ext_resuelta): error None si todo pasa, y la
+    extensión resuelta (materializada cuando el payload no la traía y el glob
+    fue único) para que el contrato la normalice.
+    """
+    inbox = inbox_dir if inbox_dir is not None else DOCUMENT_INBOX_DIR
+
+    # Resolución del archivo: ext explícita o glob único sobre <document_id>.*
+    if ext is not None:
+        candidatos = [inbox / f"{document_id}.{ext}"]
+        if not candidatos[0].is_file():
+            return (
+                f"el documento '{document_id}.{ext}' no existe en el inbox "
+                f"({inbox}) — deposita el archivo antes de despachar",
+                None,
+            )
+    else:
+        encontrados = sorted(inbox.glob(f"{document_id}.*")) if inbox.is_dir() else []
+        if not encontrados:
+            return (
+                f"no hay ningún archivo '{document_id}.*' en el inbox ({inbox}) "
+                f"— deposita el documento antes de despachar",
+                None,
+            )
+        if len(encontrados) > 1:
+            nombres = ", ".join(p.name for p in encontrados)
+            return (
+                f"ambigüedad de extensión para '{document_id}': hay {len(encontrados)} "
+                f"archivos ({nombres}) — manda 'ext' explícito en el payload",
+                None,
+            )
+        candidatos = encontrados
+
+    path = candidatos[0]
+    ext_resuelta = path.suffix.lstrip(".").lower() or None
+
+    # Extensión permitida
+    if path.suffix.lower() not in DOCUMENT_ALLOWED_EXTENSIONS:
+        return (
+            f"la extensión '{path.suffix}' de '{path.name}' no está permitida "
+            f"(permitidas: {', '.join(sorted(DOCUMENT_ALLOWED_EXTENSIONS))})",
+            None,
+        )
+
+    # Tamaño máximo (25 MB)
+    try:
+        size = path.stat().st_size
+    except OSError as error:
+        return f"no se pudo leer el tamaño de '{path.name}' ({error})", None
+    if size > DOCUMENT_MAX_BYTES:
+        return (
+            f"'{path.name}' pesa {size} bytes (> {DOCUMENT_MAX_BYTES} = 25 MB) "
+            f"— fuera del límite del contrato",
+            None,
+        )
+
+    # Magic bytes: %PDF en PDF; UTF-8 decodificable en texto
+    try:
+        raw = path.read_bytes()
+    except OSError as error:
+        return f"no se pudo leer '{path.name}' ({error})", None
+    if path.suffix.lower() == ".pdf":
+        if not raw.startswith(b"%PDF"):
+            return (
+                f"'{path.name}' declara extensión .pdf pero sus magic bytes no "
+                f"son %PDF — archivo corrupto o mal renombrado",
+                None,
+            )
+    else:
+        try:
+            raw.decode("utf-8")
+        except UnicodeDecodeError as error:
+            return (
+                f"'{path.name}' no decodifica como UTF-8 ({error}) — no es un "
+                f"texto válido",
+                None,
+            )
+
+    return None, ext_resuelta
+
+
 class VectorizeDocumentEventPayload(TaskPayloadContract):
     """Contrato de 'vectorize_document_event' (ADR-010-002, #138): ingesta de un documento completo del volumen data/inbox/. El cliente manda el document_id (charset restringido: jamás un path — el path se construye por convención como data/inbox/<document_id>.<ext>) y opcionalmente ext: si no se manda, el core resuelve la extensión por glob único sobre data/inbox/<document_id>.* y falla veneno determinista si hay ambigüedad (más de un archivo con ese document_id). El archivo en sí NO viaja por MCP: la validación sobre el archivo (extensión permitida, tamaño máximo, magic bytes) es ADR-010-003 (#139) y el handler (hash, parseo, chunking, upsert dual) es ADR-010-004 (#140)."""
 
@@ -299,6 +404,20 @@ class VectorizeDocumentEventPayload(TaskPayloadContract):
             "nunca viaja por el contrato."
         ),
     )
+
+    @model_validator(mode="after")
+    def _documento_valido_en_frontera(self) -> "VectorizeDocumentEventPayload":
+        """[ADR-010-003, #139] El oráculo vive sobre el archivo del volumen:
+        existencia, extensión permitida, ≤25 MB y magic bytes. Si no se mandó
+        'ext', se resuelve por glob único y se materializa aquí. Incumplir es
+        fallo determinista (DocumentInboxError ⊂ ValueError): lo que pasa el
+        dispatch, parsea."""
+        problema, ext_resuelta = _validar_documento_inbox(self.document_id, self.ext)
+        if problema is not None:
+            raise DocumentInboxError(problema)
+        if self.ext is None and ext_resuelta is not None:
+            self.ext = ext_resuelta
+        return self
 
 
 class TaskContractRegistry:
