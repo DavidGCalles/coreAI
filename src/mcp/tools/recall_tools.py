@@ -1,12 +1,14 @@
 """
-Tools MCP de recall síncrono read-only (ADR-005-002).
+Tools MCP de recall síncrono read-only (ADR-005-002), con recall tipado
+por search_type (ADR-010-005, #141).
 
 Apertura síncrona ACOTADA del sustrato (enmienda ADR-005, 26 oct): el recall
 es request-response y no crea tasks — el async lane queda SOLO para la
-ingesta. Capa fina estricta: valida la forma en el borde (antes de abrir
-cualquier sesión), delega la política en HybridMemoryManager y formatea
-la respuesta. Cero escrituras: sin dispatch, sin factura en llm_audit, y
-la consulta (texto o imagen) nunca se persiste.
+ingesta. Capa fina estricta: valida la forma en el borde (envelope plano +
+contrato del search_type, ANTES de abrir cualquier sesión), delega la
+política en HybridMemoryManager y formatea la respuesta. Cero escrituras:
+sin dispatch, sin factura en llm_audit, y la consulta (texto o imagen)
+nunca se persiste.
 
 Higiene de superficies: descripciones escuetas y funcionales, sin
 numeración interna en lo que ven los clientes.
@@ -16,6 +18,7 @@ import logging
 
 from mcp.types import Tool
 
+from src.contracts.search_registry import SearchType, search_contract_registry
 from src.db.database import AsyncSessionLocal
 from src.db.vector_db import get_qdrant_client
 from src.repositories.relational import EventRepository, LLMAuditRepository
@@ -27,15 +30,18 @@ from src.schemas.recall import RecallImageRequest, RecallResponse, RecallTextReq
 logger = logging.getLogger(__name__)
 
 SEARCH_CONTEXT_DESCRIPTION = (
-    "Búsqueda semántica read-only sobre la memoria de texto: "
-    "recorre todas las colecciones de texto, ordena por similitud y devuelve "
-    "los top_k resultados con su score y su colección de origen. Filtro "
-    "opcional de owner (slug de la entidad titular) para acotar los "
-    "resultados a una titularidad; sin filtro, toda la memoria visible "
-    "hoy. Sin resultados sobre el umbral = no-match honesto (lista "
-    "vacía). Cero mutación: no crea tareas ni escribe memoria; la "
-    "consistencia con las ingestas es eventual — consulta las tareas con "
-    "coreai_get_task."
+    "Búsqueda read-only sobre la memoria de texto, tipada por search_type "
+    "(opcional, default 'semantic'). 'semantic': recorre todas las "
+    "colecciones de texto, ordena por similitud con la query y devuelve "
+    "los top_k resultados con su score y su colección de origen. "
+    "'document': devuelve TODOS los chunks del documento indicado por "
+    "document_id (el mismo identificador de la ingesta), ordenados por "
+    "chunk_index, sin embed de consulta. En ambos tipos, filtros opcionales "
+    "de owner (slug de la entidad titular) y project. El contrato de cada "
+    "search_type se publica como resource en coreai://contracts/search/"
+    "{search_type}. Sin resultados = no-match honesto (lista vacía). Cero "
+    "mutación: no crea tareas ni escribe memoria; la consistencia con las "
+    "ingestas es eventual — consulta las tareas con coreai_get_task."
 )
 
 SEARCH_IMAGE_DESCRIPTION = (
@@ -74,8 +80,16 @@ async def handle_recall_tool(name: str, arguments: dict) -> dict:
 
     # 1. Validación de forma en el borde, ANTES de abrir sesión: un argumento
     #    malformado jamás abre transacción (DoD: negativos sin transacción).
+    #    En coreai_search_context se valida además el CONTRATO del search_type
+    #    (ADR-010-005): cada tipo exige sus campos y rechaza los del otro
+    #    (extra=forbid), igual que la frontera de dispatch valida el payload
+    #    contra el contrato del task_type (ADR-006).
     try:
         request = request_model.model_validate(arguments)
+        search_args: dict | None = None
+        if name == "coreai_search_context":
+            search_args = {k: v for k, v in arguments.items() if k != "search_type"}
+            search_args = search_contract_registry.validate(request.search_type, search_args)
     except Exception as e:
         logger.warning("Argumentos malformados en %s: %s", name, e)
         return {
@@ -99,13 +113,21 @@ async def handle_recall_tool(name: str, arguments: dict) -> dict:
             )
 
             if name == "coreai_search_context":
-                hits = await manager.recall_text(
-                    query=request.query,
-                    project=request.project,
-                    owner=request.owner,
-                    top_k=request.top_k,
-                    score_threshold=request.score_threshold,
-                )
+                assert search_args is not None  # validado en el borde
+                if request.search_type == SearchType.DOCUMENT:
+                    hits = await manager.recall_document(
+                        document_id=search_args["document_id"],
+                        project=search_args.get("project"),
+                        owner=search_args.get("owner"),
+                    )
+                else:
+                    hits = await manager.recall_text(
+                        query=search_args["query"],
+                        project=search_args.get("project"),
+                        owner=search_args.get("owner"),
+                        top_k=search_args["top_k"],
+                        score_threshold=search_args["score_threshold"],
+                    )
             else:
                 hits = await manager.recall_image(
                     image_data_uri=request.image,
