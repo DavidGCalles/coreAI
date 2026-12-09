@@ -39,6 +39,15 @@ from src.contracts import (
 from src.mcp.tools.task_tools import handle_task_tool
 
 
+@pytest.fixture
+def inbox(tmp_path, monkeypatch):
+    """Inbox monkeypatheado a un tmp_path: la validación de documento en
+    frontera (#139) hace I/O real sobre el volumen, así que los tests que
+    despachan documentos escriben aquí sus fixtures."""
+    monkeypatch.setattr("src.contracts.registry.DOCUMENT_INBOX_DIR", tmp_path)
+    return tmp_path
+
+
 def _data_uri_real(formato: str, mime: str) -> str:
     """Data URI con una imagen RASTER real generada con PIL — la frontera
     exige decodificable, y un fixture inventado ('hello' en bytes) ya no pasa."""
@@ -316,21 +325,26 @@ class TestRegistryValidateVectorizeDocumentEvent:
     excluido por construcción (el charset del document_id no admite '/' ni '.').
     """
 
-    def test_validate_accepts_canonical_payload(self):
-        """Canon mínimo: solo document_id; defaults materializados (title/ext/project None)."""
+    def test_validate_accepts_canonical_payload(self, inbox):
+        """Canon mínimo: solo document_id; defaults materializados (title/project None).
+
+        La ext la materializa la frontera leyendo el inbox (#139): con un único
+        informe-2026_q4.md presente, ext vuelve 'md'."""
+        (inbox / "informe-2026_q4.md").write_bytes("# Informe Q4\n".encode("utf-8"))
         validated = task_contract_registry.validate(
             TaskType.VECTORIZE_DOCUMENT_EVENT, {"document_id": "informe-2026_q4"}
         )
         assert validated == {
             "document_id": "informe-2026_q4",
             "title": None,
-            "ext": None,
+            "ext": "md",
             "project": None,
             "domain": "system",
             "visibility": "private",
         }
 
-    def test_validate_accepts_title_ext_project_domain_visibility(self):
+    def test_validate_accepts_title_ext_project_domain_visibility(self, inbox):
+        (inbox / "doc-1.pdf").write_bytes(b"%PDF-1.4\n%%EOF")
         validated = task_contract_registry.validate(
             TaskType.VECTORIZE_DOCUMENT_EVENT,
             {
@@ -397,11 +411,6 @@ class TestFrontierValidaDocumentoInbox:
     parsea: todo incumplimiento es fallo de contrato determinista.
     """
 
-    @pytest.fixture
-    def inbox(self, tmp_path, monkeypatch):
-        monkeypatch.setattr("src.contracts.registry.DOCUMENT_INBOX_DIR", tmp_path)
-        return tmp_path
-
     def _escribe(self, inbox, nombre: str, contenido: bytes):
         p = inbox / nombre
         p.write_bytes(contenido)
@@ -409,7 +418,7 @@ class TestFrontierValidaDocumentoInbox:
 
     def test_acepta_pdf_y_materializa_ext_resuelta(self, inbox):
         """Sin 'ext' en el payload: glob único sobre doc-1.* → ext materializada."""
-        self._escribe(inbox, "doc-1.pdf", b"%PDF-1.4 contenido mínimo\n%%EOF")
+        self._escribe(inbox, "doc-1.pdf", "%PDF-1.4 contenido mínimo\n%%EOF".encode("utf-8"))
         validated = task_contract_registry.validate(
             TaskType.VECTORIZE_DOCUMENT_EVENT, {"document_id": "doc-1"}
         )
@@ -459,7 +468,9 @@ class TestFrontierValidaDocumentoInbox:
     def test_rechaza_mas_de_25mb(self, inbox):
         p = inbox / "grande.pdf"
         p.write_bytes(b"%PDF-1.4")
-        with p.open("ab") as f:
+        # r+b y no ab: con O_APPEND el write ignora el seek y el archivo
+        # quedaría de 10 bytes; así el seek posiciona de verdad.
+        with p.open("r+b") as f:
             f.seek(25 * 1024 * 1024)  # archivo sparse: 25 MB + 1 byte sin ocupar disco real
             f.write(b"x")
         with pytest.raises(ValidationError) as exc_info:
