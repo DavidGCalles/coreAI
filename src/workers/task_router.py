@@ -785,6 +785,133 @@ def _parsear_documento(raw: bytes, ext: str) -> list[dict]:
     return chunks
 
 
+def _payload_documento(payload: Any, task_id) -> dict:
+    """
+    Extracción estricta del payload de vectorize_document_event (ADR-006):
+    la frontera ya validó y normalizó; aquí solo se ejecuta.
+    """
+    if not isinstance(payload, dict):
+        raise ValueError(f"Payload corrupto para la tarea {task_id}: no es un objeto JSON.")
+    try:
+        return {
+            "document_id": payload["document_id"],
+            "ext": payload["ext"],
+            "title": payload.get("title"),
+            "project": payload.get("project"),
+            "domain": DomainType(str(payload.get("domain", DomainType.SYSTEM.value)).lower()),
+            "visibility": Visibility(str(payload.get("visibility", Visibility.PRIVATE.value)).lower()),
+        }
+    except (KeyError, ValueError, TypeError) as contract_error:
+        raise ValueError(
+            f"Payload de vectorize_document_event corrupto en la tarea {task_id}: {contract_error}"
+        ) from contract_error
+
+
+def _leer_archivo_documento(document_id: str, ext: str) -> bytes:
+    """
+    Lee el archivo del volumen (la frontera ya lo validó; si falta ahora es
+    corrupción de cola, fallo determinista). Se accede vía la constante del
+    registro de contratos para que los tests puedan monkeypatchear el inbox.
+    """
+    path = contracts_registry.DOCUMENT_INBOX_DIR / f"{document_id}.{ext}"
+    try:
+        return path.read_bytes()
+    except OSError as error:
+        raise ValueError(
+            f"El documento '{path.name}' ya no está en el inbox ({path}): {error}"
+        ) from error
+
+
+async def _comprobar_inmutabilidad(vector_repo: VectorRepository, document_id: str, content_hash: str) -> None:
+    """
+    Inmutabilidad por contenido: si ya existe el chunk 0 de este documento, su
+    payload guarda el content_hash. Disonante = fallo determinista
+    (DocumentHashMismatchError); idéntico = re-dispatch que converge.
+    """
+    punto_cero = uuid.uuid5(DOCUMENT_POINT_NAMESPACE, f"{document_id}:0")
+    localizado = await vector_repo.locate_point(str(punto_cero))
+    if localizado is None:
+        return
+    _, payload_previo = localizado
+    hash_previo = payload_previo.get("content_hash")
+    if hash_previo != content_hash:
+        raise DocumentHashMismatchError(
+            f"Re-dispatch de '{document_id}' con contenido distinto "
+            f"(hash actual {content_hash[:12]}… ≠ previo {str(hash_previo)[:12]}…): "
+            f"la inmutabilidad es por contenido — deposita la versión nueva "
+            f"con otro document_id."
+        )
+    logger.info(
+        "  [Worker] Re-dispatch idéntico de '%s' (hash %s…): converge sin duplicar",
+        document_id, content_hash[:12],
+    )
+
+
+async def _embed_chunk(llm_client: LLMClient, texto: str, document_id: str, index: int) -> tuple[list, int, str]:
+    """Embedding de un chunk vía gateway LiteLLM (grupo text-embedding, nunca Infinity directo)."""
+    embedding = await llm_client.generate_embedding(
+        EmbeddingRequest(model=TEXT_EMBEDDING_MODEL, input=texto)
+    )
+    vector = embedding.data[0].embedding if embedding.data else None
+    if not vector:
+        raise ValueError(
+            f"Gateway devolvió embedding vacío para el chunk {index} de '{document_id}'."
+        )
+    return vector, embedding.usage.total_tokens, embedding.model
+
+
+async def _upsert_chunk_dual(
+    event_repo: EventRepository,
+    vector_repo: VectorRepository,
+    *,
+    point_id: uuid.UUID,
+    chunk: dict,
+    index: int,
+    total_chunks: int,
+    content_hash: str,
+    document_id: str,
+    ext: str,
+    title: Any,
+    project: Any,
+    domain: DomainType,
+    visibility: Visibility,
+    entity_id: uuid.UUID,
+    owner: str | None,
+    vector: list,
+) -> None:
+    """
+    Upsert dual de un chunk: el Event ES el punto (id = point_id UUIDv5, upsert
+    idempotente por PK) y el vector en Qdrant con el payload compartido de metadatos.
+    """
+    await event_repo.upsert(
+        id=point_id,
+        entity_id=entity_id,
+        content=chunk["text"],
+        domain=domain,
+        visibility=visibility,
+    )
+    await vector_repo.upsert(
+        domain=domain,
+        entity_id=point_id,
+        vector=vector,
+        payload={
+            "tenant_id": str(entity_id),
+            "owner": owner,
+            "content": chunk["text"],
+            "document_id": document_id,
+            "chunk_index": index,
+            "total_chunks": total_chunks,
+            "page": chunk["page"],
+            "ext": ext,
+            "content_hash": content_hash,
+            "title": title,
+            "project": project,
+            "domain": domain.value,
+            "visibility": visibility.value,
+        },
+    )
+
+
 async def handle_vectorize_document_event(task: Task, session: AsyncSession) -> None:
     """
     Manejador de ingesta de documentos (ADR-010-004, #140).
@@ -792,30 +919,19 @@ async def handle_vectorize_document_event(task: Task, session: AsyncSession) -> 
     Flujo: leer el archivo del inbox, SHA-256 del contenido (inmutabilidad por
     contenido: hash disonante = DocumentHashMismatchError, fallo determinista),
     parseo (PDF por páginas con pypdf; MD/TXT por secciones y párrafos), chunking
-    por ventana fija, embedding por chunk vía gateway LiteLLM (grupo
-    text-embedding, NUNCA Infinity directo) y upsert DUAL: Qdrant (point_id UUIDv5
-    determinista por document_id:chunk_index) + Postgres (un Event por chunk con
-    id = point_id y content = texto del chunk: el evento ES el punto).
+    por ventana fija, embedding por chunk vía gateway LiteLLM y upsert DUAL:
+    Qdrant (point_id UUIDv5 determinista por document_id:chunk_index) + Postgres
+    (un Event por chunk con id = point_id: el evento ES el punto).
+
+    Descompuesto en piezas (review #151): _payload_documento, _leer_archivo_documento,
+    _comprobar_inmutabilidad, _embed_chunk y _upsert_chunk_dual.
     """
     task_id = task.id
     logger.info("  [Worker] Ingeriendo documento para la tarea %s", task_id)
 
-    payload = task.payload
-    if not isinstance(payload, dict):
-        raise ValueError(f"Payload corrupto para la tarea {task_id}: no es un objeto JSON.")
-
-    # Extracción estricta (ADR-006): la frontera ya validó y normalizó.
-    try:
-        document_id = payload["document_id"]
-        ext = payload["ext"]
-        title = payload.get("title")
-        project = payload.get("project")
-        domain = DomainType(str(payload.get("domain", DomainType.SYSTEM.value)).lower())
-        visibility = Visibility(str(payload.get("visibility", Visibility.PRIVATE.value)).lower())
-    except (KeyError, ValueError, TypeError) as contract_error:
-        raise ValueError(
-            f"Payload de vectorize_document_event corrupto en la tarea {task_id}: {contract_error}"
-        ) from contract_error
+    datos = _payload_documento(task.payload, task_id)
+    document_id = datos["document_id"]
+    ext = datos["ext"]
 
     # Resolución relacional (mismo patrón que el resto de handlers)
     stmt = select(Session).where(Session.id == task.session_id)
@@ -829,17 +945,7 @@ async def handle_vectorize_document_event(task: Task, session: AsyncSession) -> 
     entity_id = task.entity_id or db_session.entity_id
     owner = await EntityRepository(session).get_slug(entity_id)
 
-    # El archivo del volumen (la frontera ya lo validó; si falta ahora es
-    # corrupción de cola — fallo determinista). Se accede vía la constante del
-    # registro de contratos para que los tests puedan monkeypatchear el inbox.
-    path = contracts_registry.DOCUMENT_INBOX_DIR / f"{document_id}.{ext}"
-    try:
-        raw = path.read_bytes()
-    except OSError as error:
-        raise ValueError(
-            f"El documento '{path.name}' ya no está en el inbox ({path}): {error}"
-        ) from error
-
+    raw = _leer_archivo_documento(document_id, ext)
     content_hash = hashlib.sha256(raw).hexdigest()
 
     qdrant_client = await get_qdrant_client()
@@ -848,29 +954,12 @@ async def handle_vectorize_document_event(task: Task, session: AsyncSession) -> 
     audit_repo = LLMAuditRepository(session)
     llm_client = LLMClient()
 
-    # Inmutabilidad por contenido: si ya existe el chunk 0 de este documento,
-    # su payload guarda el content_hash — disonante = fallo determinista.
-    punto_cero = uuid.uuid5(DOCUMENT_POINT_NAMESPACE, f"{document_id}:0")
-    localizado = await vector_repo.locate_point(str(punto_cero))
-    if localizado is not None:
-        _, payload_previo = localizado
-        hash_previo = payload_previo.get("content_hash")
-        if hash_previo != content_hash:
-            raise DocumentHashMismatchError(
-                f"Re-dispatch de '{document_id}' con contenido distinto "
-                f"(hash actual {content_hash[:12]}… ≠ previo {str(hash_previo)[:12]}…): "
-                f"la inmutabilidad es por contenido — deposita la versión nueva "
-                f"con otro document_id."
-            )
-        logger.info(
-            "  [Worker] Re-dispatch idéntico de '%s' (hash %s…): converge sin duplicar",
-            document_id, content_hash[:12],
-        )
+    await _comprobar_inmutabilidad(vector_repo, document_id, content_hash)
 
     chunks = _parsear_documento(raw, ext)
     if not chunks:
         raise ValueError(
-            f"El documento '{path.name}' no produjo ningún chunk de texto (vacío tras parseo)."
+            f"El documento '{document_id}.{ext}' no produjo ningún chunk de texto (vacío tras parseo)."
         )
     total_chunks = len(chunks)
 
@@ -879,49 +968,25 @@ async def handle_vectorize_document_event(task: Task, session: AsyncSession) -> 
     try:
         for index, chunk in enumerate(chunks):
             point_id = uuid.uuid5(DOCUMENT_POINT_NAMESPACE, f"{document_id}:{index}")
-            embedding = await llm_client.generate_embedding(
-                EmbeddingRequest(model=TEXT_EMBEDDING_MODEL, input=chunk["text"])
-            )
-            vector = embedding.data[0].embedding if embedding.data else None
-            if not vector:
-                raise ValueError(
-                    f"Gateway devolvió embedding vacío para el chunk {index} de '{document_id}'."
-                )
-            modelo_usado = embedding.model
-            total_tokens += embedding.usage.total_tokens
-
-            # Fuente relacional: el Event ES el punto (id = point_id UUIDv5),
-            # con el texto del chunk como content. Upsert idempotente por PK:
-            # en un re-dispatch idéntico el hash converge a los mismos point_id
-            # y el re-insert es no-op atómico (ON CONFLICT DO NOTHING), no un
-            # IntegrityError (fallo visto en el E2E del 9 dic 2026).
-            await event_repo.upsert(
-                id=point_id,
+            vector, tokens, modelo_usado = await _embed_chunk(llm_client, chunk["text"], document_id, index)
+            total_tokens += tokens
+            await _upsert_chunk_dual(
+                event_repo,
+                vector_repo,
+                point_id=point_id,
+                chunk=chunk,
+                index=index,
+                total_chunks=total_chunks,
+                content_hash=content_hash,
+                document_id=document_id,
+                ext=ext,
+                title=datos["title"],
+                project=datos["project"],
+                domain=datos["domain"],
+                visibility=datos["visibility"],
                 entity_id=entity_id,
-                content=chunk["text"],
-                domain=domain,
-                visibility=visibility,
-            )
-            # Vector dual en Qdrant con payload compartido de metadatos.
-            await vector_repo.upsert(
-                domain=domain,
-                entity_id=point_id,
+                owner=owner,
                 vector=vector,
-                payload={
-                    "tenant_id": str(entity_id),
-                    "owner": owner,
-                    "content": chunk["text"],
-                    "document_id": document_id,
-                    "chunk_index": index,
-                    "total_chunks": total_chunks,
-                    "page": chunk["page"],
-                    "ext": ext,
-                    "content_hash": content_hash,
-                    "title": title,
-                    "project": project,
-                    "domain": domain.value,
-                    "visibility": visibility.value,
-                },
             )
 
         await audit_repo.create(
