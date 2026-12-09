@@ -353,7 +353,7 @@ def _validar_documento_inbox(
 
 
 class VectorizeDocumentEventPayload(TaskPayloadContract):
-    """Contrato de 'vectorize_document_event' (ADR-010-002, #138): ingesta de un documento completo del volumen data/inbox/. El cliente manda el document_id (charset restringido: jamás un path — el path se construye por convención como data/inbox/<document_id>.<ext>) y opcionalmente ext: si no se manda, el core resuelve la extensión por glob único sobre data/inbox/<document_id>.* y falla veneno determinista si hay ambigüedad (más de un archivo con ese document_id). El archivo en sí NO viaja por MCP: la validación sobre el archivo (extensión permitida, tamaño máximo, magic bytes) es ADR-010-003 (#139) y el handler (hash, parseo, chunking, upsert dual) es ADR-010-004 (#140)."""
+    """Contrato de 'vectorize_document_event': ingesta de un documento completo del volumen data/inbox/. El cliente manda el document_id (charset restringido: jamás un path — el path se construye por convención como data/inbox/<document_id>.<ext>) y opcionalmente ext: si no se manda, el core resuelve la extensión por glob único sobre data/inbox/<document_id>.* y falla de forma determinista si hay ambigüedad (más de un archivo con ese document_id). El archivo en sí NO viaja por MCP: la validación sobre el archivo (extensión permitida, tamaño máximo, magic bytes) se hace después, en el núcleo."""
 
     document_id: str = Field(
         ...,
@@ -379,10 +379,10 @@ class VectorizeDocumentEventPayload(TaskPayloadContract):
         description=(
             "Extensión del archivo SIN el punto (p. ej. 'pdf'). Opcional: si "
             "no se manda, el core resuelve por glob único sobre "
-            "data/inbox/<document_id>.* y falla veneno determinista si hay "
+            "data/inbox/<document_id>.* y falla de forma determinista si hay "
             "ambigüedad (más de un archivo con ese document_id). La lista "
             "de extensiones permitidas (.pdf/.md/.markdown/.txt) se valida "
-            "en frontera (ADR-010-003, #139), no aquí."
+            "en la frontera del dispatch, no aquí."
         ),
     )
     project: str | None = Field(
@@ -398,10 +398,9 @@ class VectorizeDocumentEventPayload(TaskPayloadContract):
         default=Visibility.PRIVATE,
         description=(
             "Flag de acceso del registro, lo declara quien registra. Por "
-            "defecto 'private'. Distinto de la titularidad (D3, ADR-012): "
-            "el owner de los puntos es el slug de la entidad del despacho, "
-            "resuelto a la escritura (ADR-012-004, #115) — la identidad "
-            "nunca viaja por el contrato."
+            "defecto 'private'. Distinto de la titularidad: el owner de los "
+            "puntos es el slug de la entidad que despacha, resuelto en el "
+            "dispatch — la identidad nunca viaja por el contrato."
         ),
     )
 
