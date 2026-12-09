@@ -21,6 +21,7 @@ class TaskType(StrEnum):
     CONSOLIDATE_MEMORY = "consolidate_memory"
     VECTORIZE_IMAGE_EVENT = "vectorize_image_event"
     AMEND_MEMORY_POINT = "amend_memory_point"
+    VECTORIZE_DOCUMENT_EVENT = "vectorize_document_event"
 
 class TaskDispatchRequest(BaseModel):
     """

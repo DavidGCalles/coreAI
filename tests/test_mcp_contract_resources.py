@@ -23,6 +23,7 @@ from src.schemas.tasks import TaskType
 from src.contracts import (
     CONTRACT_URI_TEMPLATE,
     ConsolidateMemoryPayload,
+    VectorizeDocumentEventPayload,
     VectorizeEventPayload,
     VectorizeImageEventPayload,
     AmendMemoryPointPayload,
@@ -42,6 +43,7 @@ MODEL_BY_TYPE = {
     "consolidate_memory": ConsolidateMemoryPayload,
     "vectorize_image_event": VectorizeImageEventPayload,
     "amend_memory_point": AmendMemoryPointPayload,
+    "vectorize_document_event": VectorizeDocumentEventPayload,
 }
 
 
