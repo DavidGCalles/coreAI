@@ -409,7 +409,7 @@ class TestFrontierValidaDocumentoInbox:
 
     def test_acepta_pdf_y_materializa_ext_resuelta(self, inbox):
         """Sin 'ext' en el payload: glob único sobre doc-1.* → ext materializada."""
-        self._escribe(inbox, "doc-1.pdf", b"%PDF-1.4 contenido mínimo\n%%EOF")
+        self._escribe(inbox, "doc-1.pdf", "%PDF-1.4 contenido mínimo\n%%EOF".encode("utf-8"))
         validated = task_contract_registry.validate(
             TaskType.VECTORIZE_DOCUMENT_EVENT, {"document_id": "doc-1"}
         )
