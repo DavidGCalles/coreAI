@@ -439,7 +439,8 @@ class HybridMemoryManager:
         lo que hay en el punto (higiene de superficies, decisión 26 oct).
         El owner viaja en el hit (ADR-012-005): la titularidad es visible,
         nunca silenciosa — mismo contrato de salida que el entity_id del
-        dispatch en el #113.
+        dispatch en el #113. document_id/chunk_index viajan solo en puntos
+        de documento (ADR-010): None en el resto, no inventado.
         """
         payload = point.payload or {}
         return MemoryHit(
@@ -450,6 +451,8 @@ class HybridMemoryManager:
             session_id=payload.get("session_id"),
             project=payload.get("project"),
             owner=payload.get("owner"),
+            document_id=payload.get("document_id"),
+            chunk_index=payload.get("chunk_index"),
         )
 
     async def recall_text(
@@ -508,6 +511,55 @@ class HybridMemoryManager:
         # Merge global por score, top_k tras el merge
         hits.sort(key=lambda hit: hit.score, reverse=True)
         return hits[:top_k]
+
+    async def recall_document(
+        self,
+        document_id: str,
+        project: str | None = None,
+        owner: str | None = None,
+    ) -> list[MemoryHit]:
+        """
+        Recall tipado 'document' (ADR-010-005, #141): TODOS los chunks del
+        documento indicado, ordenados por chunk_index.
+
+        Sin embedding de consulta: read-only puro, cero factura en llm_audit
+        (aún más que el recall semántico, que al menos embebe la query).
+        Los filtros project/owner aplican sobre el payload del chunk, igual
+        que en el sweep semántico. Colección inexistente = MissingCollectionError
+        (mismo criterio que recall_text: fallo de arranque, no no-match).
+        Documento sin chunks = lista vacía honesta.
+        """
+        existentes = await self.vector_repo.collection_names()
+        faltantes = [d.value for d in DomainType if d.value not in existentes]
+        if faltantes:
+            raise MissingCollectionError(
+                f"Recall bloqueado: colecciones inexistentes en el vector "
+                f"store ({', '.join(faltantes)}). El sustrato no está "
+                f"inicializado — esto es un fallo de arranque, no un no-match "
+                f"de la búsqueda."
+            )
+
+        puntos = await self.vector_repo.scroll_documents(
+            document_id, project=project, owner=owner
+        )
+        hits = [
+            MemoryHit(
+                point_id=point_id,
+                domain=collection,
+                score=None,  # sin consulta no hay similitud que puntuar
+                content=payload.get("content"),
+                session_id=payload.get("session_id"),
+                project=payload.get("project"),
+                owner=payload.get("owner"),
+                document_id=payload.get("document_id"),
+                chunk_index=payload.get("chunk_index"),
+            )
+            for collection, point_id, payload in puntos
+        ]
+        # Orden canónico del documento: por chunk_index; los puntos sin
+        # chunk_index (no son de documento) quedan al final, estable.
+        hits.sort(key=lambda hit: (hit.chunk_index is None, hit.chunk_index or 0))
+        return hits
 
     async def recall_image(
         self,
