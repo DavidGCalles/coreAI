@@ -21,6 +21,7 @@ class TaskType(StrEnum):
     CONSOLIDATE_MEMORY = "consolidate_memory"
     VECTORIZE_IMAGE_EVENT = "vectorize_image_event"
     AMEND_MEMORY_POINT = "amend_memory_point"
+    VECTORIZE_DOCUMENT_EVENT = "vectorize_document_event"
 
 class TaskDispatchRequest(BaseModel):
     """
@@ -44,7 +45,7 @@ class TaskDispatchRequest(BaseModel):
         description="Carga útil en formato JSON con los datos específicos de la tarea."
     )
     session_id: UUID | None = Field(
-        None, 
+        None,
         description="Opcional. UUID de la sesión si la tarea pertenece a un hilo existente."
     )
     entity: str | None = Field(
@@ -116,7 +117,7 @@ class TaskGetRequest(BaseModel):
     Única clave de consulta: el task_id tal como lo devolvió coreai_dispatch_task.
     """
     task_id: UUID = Field(
-        ..., 
+        ...,
         description="UUID de la tarea, tal como lo devolvió coreai_dispatch_task."
     )
 
@@ -134,7 +135,7 @@ class TaskStatusResponse(BaseModel):
         description="Tipo de la tarea, extraído del JSONB payload. None si el payload está corrupto."
     )
     status: str = Field(
-        ..., 
+        ...,
         description="PENDING | RUNNING | COMPLETED | FAILED."
     )
     error_trace: str | None = Field(
