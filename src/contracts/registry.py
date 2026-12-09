@@ -235,6 +235,72 @@ class AmendMemoryPointPayload(TaskPayloadContract):
     )
 
 
+# --- Contrato de ingesta de documentos completos (ADR-010-002, #138) ---
+#
+# El cliente manda IDENTIFICADORES, jamás paths: el path del documento se
+# construye por convención (data/inbox/<document_id>.<ext>, volumen montado
+# por ADR-010-001 #137) — el path traversal queda excluido por construcción
+# (el charset del document_id no admite '/' ni '.'). El transporte MCP solo
+# lleva la referencia; el archivo vive en el volumen, jamás en el payload.
+
+DOCUMENT_ID_PATTERN = r"^[A-Za-z0-9_-]{1,128}$"
+DOCUMENT_EXT_PATTERN = r"^[A-Za-z0-9]{1,10}$"
+
+
+class VectorizeDocumentEventPayload(TaskPayloadContract):
+    """Contrato de 'vectorize_document_event' (ADR-010-002, #138): ingesta de un documento completo del volumen data/inbox/. El cliente manda el document_id (charset restringido: jamás un path — el path se construye por convención como data/inbox/<document_id>.<ext>) y opcionalmente ext: si no se manda, el core resuelve la extensión por glob único sobre data/inbox/<document_id>.* y falla veneno determinista si hay ambigüedad (más de un archivo con ese document_id). El archivo en sí NO viaja por MCP: la validación sobre el archivo (extensión permitida, tamaño máximo, magic bytes) es ADR-010-003 (#139) y el handler (hash, parseo, chunking, upsert dual) es ADR-010-004 (#140)."""
+
+    document_id: str = Field(
+        ...,
+        pattern=DOCUMENT_ID_PATTERN,
+        description=(
+            "Identificador del documento dentro del inbox "
+            "(data/inbox/<document_id>.<ext>). Charset restringido "
+            "^[A-Za-z0-9_-]{1,128}$: sin '/', sin '.', sin espacios — el "
+            "path traversal queda excluido por construcción. Obligatorio."
+        ),
+    )
+    title: str | None = Field(
+        None,
+        min_length=1,
+        description=(
+            "Título legible del documento. Opcional; persiste en la "
+            "metadata de los puntos résultant."
+        ),
+    )
+    ext: str | None = Field(
+        None,
+        pattern=DOCUMENT_EXT_PATTERN,
+        description=(
+            "Extensión del archivo SIN el punto (p. ej. 'pdf'). Opcional: si "
+            "no se manda, el core resuelve por glob único sobre "
+            "data/inbox/<document_id>.* y falla veneno determinista si hay "
+            "ambigüedad (más de un archivo con ese document_id). La lista "
+            "de extensiones permitidas (.pdf/.md/.markdown/.txt) se valida "
+            "en frontera (ADR-010-003, #139), no aquí."
+        ),
+    )
+    project: str | None = Field(
+        None,
+        min_length=1,
+        description="Proyecto de procedencia del documento. Opcional.",
+    )
+    domain: DomainType = Field(
+        default=DomainType.SYSTEM,
+        description="Dominio del nodo de memoria. Por defecto 'system'.",
+    )
+    visibility: Visibility = Field(
+        default=Visibility.PRIVATE,
+        description=(
+            "Flag de acceso del registro, lo declara quien registra. Por "
+            "defecto 'private'. Distinto de la titularidad (D3, ADR-012): "
+            "el owner de los puntos es el slug de la entidad del despacho, "
+            "resuelto a la escritura (ADR-012-004, #115) — la identidad "
+            "nunca viaja por el contrato."
+        ),
+    )
+
+
 class TaskContractRegistry:
     """Fuente única de verdad de los contratos de tarea."""
 
@@ -306,3 +372,4 @@ task_contract_registry.register(TaskType.VECTORIZE_EVENT, VectorizeEventPayload)
 task_contract_registry.register(TaskType.CONSOLIDATE_MEMORY, ConsolidateMemoryPayload)
 task_contract_registry.register(TaskType.VECTORIZE_IMAGE_EVENT, VectorizeImageEventPayload)
 task_contract_registry.register(TaskType.AMEND_MEMORY_POINT, AmendMemoryPointPayload)
+task_contract_registry.register(TaskType.VECTORIZE_DOCUMENT_EVENT, VectorizeDocumentEventPayload)
