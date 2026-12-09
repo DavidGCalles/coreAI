@@ -389,6 +389,102 @@ class TestRegistryValidateVectorizeDocumentEvent:
             )
 
 
+class TestFrontierValidaDocumentoInbox:
+    """Validación de documento en frontera leyendo del volumen (ADR-010-003, #139).
+
+    El inbox se monkeypathea a un tmp_path: la validación es I/O real sobre
+    archivos, igual que la de imagen con PIL (#61). Lo que pasa el dispatch,
+    parsea: todo incumplimiento es fallo de contrato determinista.
+    """
+
+    @pytest.fixture
+    def inbox(self, tmp_path, monkeypatch):
+        monkeypatch.setattr("src.contracts.registry.DOCUMENT_INBOX_DIR", tmp_path)
+        return tmp_path
+
+    def _escribe(self, inbox, nombre: str, contenido: bytes):
+        p = inbox / nombre
+        p.write_bytes(contenido)
+        return p
+
+    def test_acepta_pdf_y_materializa_ext_resuelta(self, inbox):
+        """Sin 'ext' en el payload: glob único sobre doc-1.* → ext materializada."""
+        self._escribe(inbox, "doc-1.pdf", b"%PDF-1.4 contenido mínimo\n%%EOF")
+        validated = task_contract_registry.validate(
+            TaskType.VECTORIZE_DOCUMENT_EVENT, {"document_id": "doc-1"}
+        )
+        assert validated["document_id"] == "doc-1"
+        assert validated["ext"] == "pdf"
+
+    def test_acepta_ext_explicita(self, inbox):
+        self._escribe(inbox, "doc-1.md", "# Título\ntexto utf-8: áéíóú ñ".encode("utf-8"))
+        validated = task_contract_registry.validate(
+            TaskType.VECTORIZE_DOCUMENT_EVENT, {"document_id": "doc-1", "ext": "md"}
+        )
+        assert validated["ext"] == "md"
+
+    @pytest.mark.parametrize("nombre", ["a.md", "a.markdown", "a.txt"])
+    def test_acepta_textos_utf8(self, inbox, nombre):
+        self._escribe(inbox, nombre, "contenido utf-8 áéíóú ñ".encode("utf-8"))
+        doc_id = nombre.rsplit(".", 1)[0]
+        validated = task_contract_registry.validate(
+            TaskType.VECTORIZE_DOCUMENT_EVENT, {"document_id": doc_id}
+        )
+        assert validated["document_id"] == doc_id
+
+    def test_rechaza_documento_ausente(self, inbox):
+        with pytest.raises(ValidationError) as exc_info:
+            task_contract_registry.validate(
+                TaskType.VECTORIZE_DOCUMENT_EVENT, {"document_id": "fantasma"}
+            )
+        assert "no hay ningún archivo" in str(exc_info.value)
+
+    def test_rechaza_ambigüedad_de_glob(self, inbox):
+        self._escribe(inbox, "doc-1.pdf", b"%PDF-1.4 x")
+        self._escribe(inbox, "doc-1.txt", b"hola")
+        with pytest.raises(ValidationError) as exc_info:
+            task_contract_registry.validate(
+                TaskType.VECTORIZE_DOCUMENT_EVENT, {"document_id": "doc-1"}
+            )
+        assert "ambigüedad" in str(exc_info.value)
+
+    def test_rechaza_extension_no_permitida(self, inbox):
+        self._escribe(inbox, "doc-1.exe", b"MZ...")
+        with pytest.raises(ValidationError) as exc_info:
+            task_contract_registry.validate(
+                TaskType.VECTORIZE_DOCUMENT_EVENT, {"document_id": "doc-1"}
+            )
+        assert "no está permitida" in str(exc_info.value)
+
+    def test_rechaza_mas_de_25mb(self, inbox):
+        p = inbox / "grande.pdf"
+        p.write_bytes(b"%PDF-1.4")
+        with p.open("ab") as f:
+            f.seek(25 * 1024 * 1024)  # archivo sparse: 25 MB + 1 byte sin ocupar disco real
+            f.write(b"x")
+        with pytest.raises(ValidationError) as exc_info:
+            task_contract_registry.validate(
+                TaskType.VECTORIZE_DOCUMENT_EVENT, {"document_id": "grande"}
+            )
+        assert "25 MB" in str(exc_info.value)
+
+    def test_rechaza_pdf_sin_magic_bytes(self, inbox):
+        self._escribe(inbox, "falso.pdf", b"esto no es un pdf de verdad")
+        with pytest.raises(ValidationError) as exc_info:
+            task_contract_registry.validate(
+                TaskType.VECTORIZE_DOCUMENT_EVENT, {"document_id": "falso"}
+            )
+        assert "%PDF" in str(exc_info.value)
+
+    def test_rechaza_texto_no_utf8(self, inbox):
+        self._escribe(inbox, "roto.txt", b"\xff\xfe\x00\x01 no es utf-8")
+        with pytest.raises(ValidationError) as exc_info:
+            task_contract_registry.validate(
+                TaskType.VECTORIZE_DOCUMENT_EVENT, {"document_id": "roto"}
+            )
+        assert "UTF-8" in str(exc_info.value)
+
+
 class TestFrontierValidaDecodificabilidad:
     """Decodificabilidad de imagen en frontera con Pillow (#61, hallazgo E2E 22 oct).
 
