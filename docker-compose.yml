@@ -15,7 +15,7 @@ services:
     volumes:
       - ./data/postgres:/var/lib/postgresql/data
     ports:
-      - "5432:5432" ##ONLY DEVELOPMENT!!!!
+      - "5432:5432" ##ONLY DEVELOPMENT!!!!!
     networks:
       - coreai_backend
     healthcheck:
@@ -223,6 +223,7 @@ services:
   prometheus:
     image: prom/prometheus:latest
     container_name: coreai_prometheus
+    restart: unless-stopped
     volumes:
       - ./data/prometheus:/prometheus
       - ./src/config/prometheus.yml:/etc/prometheus/prometheus.yml
