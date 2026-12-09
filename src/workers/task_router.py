@@ -755,7 +755,8 @@ def _parsear_documento(raw: bytes, ext: str) -> list[dict]:
 
     texto = raw.decode("utf-8")
     if ext in ("md", "markdown"):
-        # Secciones por cabeceras (líneas que empiezan con #)
+        # Secciones por cabeceras (líneas que empiezan con #): cada sección
+        # se chunkea entera, así la cabecera da contexto a su contenido.
         bloques: list[str] = []
         seccion_actual: list[str] = []
         for linea in texto.splitlines():
@@ -767,16 +768,19 @@ def _parsear_documento(raw: bytes, ext: str) -> list[dict]:
                 seccion_actual.append(linea)
         if seccion_actual:
             bloques.append("\n".join(seccion_actual))
+        por_parrafos = False  # md: la sección va entera
     else:
         bloques = [texto]
+        por_parrafos = True  # txt: por párrafos
 
     chunks = []
     for bloque in bloques:
-        for parrafo in bloque.split("\n\n"):
-            parrafo = parrafo.strip()
-            if not parrafo:
+        unidades = bloque.split("\n\n") if por_parrafos else [bloque]
+        for unidad in unidades:
+            unidad = unidad.strip()
+            if not unidad:
                 continue
-            for fragmento in _chunk_por_ventana(parrafo):
+            for fragmento in _chunk_por_ventana(unidad):
                 chunks.append({"text": fragmento, "page": None})
     return chunks
 
