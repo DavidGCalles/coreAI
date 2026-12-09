@@ -12,7 +12,7 @@ import httpx
 import pytest
 from pydantic import ValidationError
 
-from src.contracts.registry import ContractNotRegisteredError, VectorizeEventPayload
+from src.contracts.registry import ContractNotRegisteredError, DocumentInboxError, VectorizeEventPayload
 from src.workers.failure_classification import es_fallo_determinista
 from src.workers.task_router import MemoryPointNotFoundError
 
@@ -39,6 +39,8 @@ def _error_de_contrato() -> ValidationError:
         _error_de_contrato(),
         # ADR-009: point_id inexistente.
         MemoryPointNotFoundError("El point_id no existe en ninguna colección registrada"),
+        # ADR-010-003: documento del inbox que no pasa la validación de frontera.
+        DocumentInboxError("no hay ningún archivo 'doc-1.*' en el inbox"),
     ],
     ids=[
         "value-error-catalogo",
@@ -46,6 +48,7 @@ def _error_de_contrato() -> ValidationError:
         "sin-contrato",
         "validacion-contrato",
         "punto-inexistente",
+        "documento-inbox",
     ],
 )
 def test_fallo_determinista_sin_reintento(error: Exception):
