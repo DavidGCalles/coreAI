@@ -255,8 +255,16 @@ async def test_error_history_acumula_sin_machacar_payload(db_session, setup_runn
 
 
 @pytest.mark.asyncio
-async def test_tarea_diferida_no_bloquea_la_cola(db_session, setup_running_task):
+async def test_tarea_diferida_no_bloquea_la_cola(db_session, setup_running_task, monkeypatch):
     """Criterio de aceptación del issue: ninguna tarea fallida detiene al resto."""
+    # Backoff amplio (1h): la diferida de A no vence durante el test. Con la
+    # base de 1s de CONFIG_FIJA la aserción dependía del reloj de la VM: si
+    # entre la transacción del retry y la del claim pasaba >=1s, available_at
+    # ya era pasado y el claim FIFO se llevaba la diferida (flake 9 dic 2026).
+    monkeypatch.setattr(config_manager, "get_retry_config", lambda: {
+        "max_retries": 3, "backoff_base_seconds": 3600.0,
+        "backoff_cap_seconds": 3600.0, "backoff_jitter": 0.0,
+    })
     repo = TaskRepository(db_session)
 
     # La tarea A falla de forma transitoria → queda PENDING diferida.

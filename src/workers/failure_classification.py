@@ -18,7 +18,7 @@ implementar la lógica "por amor al arte después de un reintento".
 from pydantic import ValidationError
 
 from src.contracts.registry import ContractNotRegisteredError, DocumentInboxError
-from src.workers.task_router import MemoryPointNotFoundError
+from src.workers.task_router import DocumentHashMismatchError, MemoryPointNotFoundError
 
 # Fallo determinista = no reintentable. Nota: en pydantic v2 ValidationError
 # ya hereda de ValueError — se lista explícito por documentar la frontera de
@@ -41,6 +41,9 @@ FALLOS_DETERMINISTAS: tuple[type[Exception], ...] = (
     # ADR-010-003 (#139): documento del inbox que no pasa la validación de
     # frontera (hereda ValueError; se lista explícito por documentar la frontera).
     DocumentInboxError,
+    # ADR-010-004 (#140): re-dispatch de documento con hash disonante — la
+    # inmutabilidad es por contenido (hereda ValueError; se lista explícito).
+    DocumentHashMismatchError,
 )
 
 

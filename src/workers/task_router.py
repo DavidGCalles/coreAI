@@ -7,6 +7,8 @@ de entrada usando Pydantic (src/schemas/tasks.py), y aqui centralizamos
 todos los manejadores de tareas.
 """
 
+import hashlib
+import io
 import logging
 from typing import Dict, Any
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -14,8 +16,9 @@ from sqlalchemy import select
 from src.db.models import Task, Session
 from src.db.vector_db import get_qdrant_client
 from src.schemas.tasks import TaskType
-from src.schemas.llm import EmbeddingRequest, IMAGE_EMBEDDING_MODEL
+from src.schemas.llm import EmbeddingRequest, IMAGE_EMBEDDING_MODEL, TEXT_EMBEDDING_MODEL
 from src.contracts import task_contract_registry
+from src.contracts import registry as contracts_registry
 from src.managers.memory_manager import HybridMemoryManager
 from src.db.models import DomainType, Visibility
 
@@ -680,6 +683,334 @@ async def handle_amend_memory_point(task: Task, session: AsyncSession) -> None:
         raise
 
 # =====================================================================
+# HANDLER DE INGESTA DE DOCUMENTOS (ADR-010-004, #140)
+# =====================================================================
+#
+# La frontera (ADR-010-002/003, #138/#139) ya validó el archivo del volumen
+# data/inbox/ y normalizó el payload: aquí solo se ejecuta. El archivo NO se
+# mueve ni se borra (v1: permanece en el inbox; el borrado queda fuera de
+# alcance).
+#
+# Inmutabilidad POR CONTENIDO: el SHA-256 del archivo es la identidad real
+# del documento. Re-dispatch con el mismo hash converge (mismos point_id
+# UUIDv5, upsert idempotente); re-dispatch con hash disonante es fallo
+# DETERMINISTA (DocumentHashMismatchError): jamás se mezcla contenido de dos
+# versiones bajo el mismo document_id.
+
+# Chunking fijo del core (v1): ventana en tokens con overlap. Constantes de
+# módulo, NO configurables por cliente (explícito del ADR-010). Aproximación
+# de token = palabra (texto.split()): determinista y sin tokenizer externo.
+DOCUMENT_CHUNK_MAX_TOKENS = 512
+DOCUMENT_CHUNK_OVERLAP_TOKENS = 64
+
+# Namespace propio para los point_id de documento: UUIDv5 determinista por
+# (document_id, chunk_index) — el re-dispatch idéntico converge al mismo punto.
+DOCUMENT_POINT_NAMESPACE = uuid.uuid5(uuid.NAMESPACE_URL, "coreai://documents")
+
+
+class DocumentHashMismatchError(ValueError):
+    """Fallo determinista: re-dispatch de un document_id cuyo archivo cambió
+    de contenido (hash disonante). La inmutabilidad es por contenido: la
+    versión nueva debe entrar con otro document_id."""
+
+
+def _chunk_por_ventana(
+    texto: str,
+    max_tokens: int = DOCUMENT_CHUNK_MAX_TOKENS,
+    overlap: int = DOCUMENT_CHUNK_OVERLAP_TOKENS,
+) -> list[str]:
+    """Ventana fija en tokens (aprox. por palabras) con overlap. Determinista:
+    mismo texto produce siempre los mismos chunks."""
+    palabras = texto.split()
+    if not palabras:
+        return []
+    paso = max(1, max_tokens - overlap)
+    chunks: list[str] = []
+    inicio = 0
+    while inicio < len(palabras):
+        fin = min(inicio + max_tokens, len(palabras))
+        chunks.append(" ".join(palabras[inicio:fin]))
+        if fin >= len(palabras):
+            break
+        inicio += paso
+    return chunks
+
+
+def _parsear_documento(raw: bytes, ext: str) -> list[dict]:
+    """Parseo v1: PDF por páginas (pypdf), MD por secciones (cabeceras) y
+    párrafos, TXT por párrafos. Devuelve una lista de {"text": str, "page": int | None}."""
+    ext = ext.lower().lstrip(".")
+    if ext == "pdf":
+        from pypdf import PdfReader
+
+        reader = PdfReader(io.BytesIO(raw))
+        chunks: list[dict] = []
+        for numero, pagina in enumerate(reader.pages, start=1):
+            texto_pagina = (pagina.extract_text() or "").strip()
+            if not texto_pagina:
+                continue
+            for fragmento in _chunk_por_ventana(texto_pagina):
+                chunks.append({"text": fragmento, "page": numero})
+        return chunks
+
+    texto = raw.decode("utf-8")
+    if ext in ("md", "markdown"):
+        # Secciones por cabeceras (líneas que empiezan con #): cada sección
+        # se chunkea entera, así la cabecera da contexto a su contenido.
+        bloques: list[str] = []
+        seccion_actual: list[str] = []
+        for linea in texto.splitlines():
+            if linea.startswith("#"):
+                if seccion_actual:
+                    bloques.append("\n".join(seccion_actual))
+                seccion_actual = [linea]
+            else:
+                seccion_actual.append(linea)
+        if seccion_actual:
+            bloques.append("\n".join(seccion_actual))
+        por_parrafos = False  # md: la sección va entera
+    else:
+        bloques = [texto]
+        por_parrafos = True  # txt: por párrafos
+
+    chunks = []
+    for bloque in bloques:
+        unidades = bloque.split("\n\n") if por_parrafos else [bloque]
+        for unidad in unidades:
+            unidad = unidad.strip()
+            if not unidad:
+                continue
+            for fragmento in _chunk_por_ventana(unidad):
+                chunks.append({"text": fragmento, "page": None})
+    return chunks
+
+
+def _payload_documento(payload: Any, task_id) -> dict:
+    """
+    Extracción estricta del payload de vectorize_document_event (ADR-006):
+    la frontera ya validó y normalizó; aquí solo se ejecuta.
+    """
+    if not isinstance(payload, dict):
+        raise ValueError(f"Payload corrupto para la tarea {task_id}: no es un objeto JSON.")
+    try:
+        return {
+            "document_id": payload["document_id"],
+            "ext": payload["ext"],
+            "title": payload.get("title"),
+            "project": payload.get("project"),
+            "domain": DomainType(str(payload.get("domain", DomainType.SYSTEM.value)).lower()),
+            "visibility": Visibility(str(payload.get("visibility", Visibility.PRIVATE.value)).lower()),
+        }
+    except (KeyError, ValueError, TypeError) as contract_error:
+        raise ValueError(
+            f"Payload de vectorize_document_event corrupto en la tarea {task_id}: {contract_error}"
+        ) from contract_error
+
+
+def _leer_archivo_documento(document_id: str, ext: str) -> bytes:
+    """
+    Lee el archivo del volumen (la frontera ya lo validó; si falta ahora es
+    corrupción de cola, fallo determinista). Se accede vía la constante del
+    registro de contratos para que los tests puedan monkeypatchear el inbox.
+    """
+    path = contracts_registry.DOCUMENT_INBOX_DIR / f"{document_id}.{ext}"
+    try:
+        return path.read_bytes()
+    except OSError as error:
+        raise ValueError(
+            f"El documento '{path.name}' ya no está en el inbox ({path}): {error}"
+        ) from error
+
+
+async def _comprobar_inmutabilidad(vector_repo: VectorRepository, document_id: str, content_hash: str) -> None:
+    """
+    Inmutabilidad por contenido: si ya existe el chunk 0 de este documento, su
+    payload guarda el content_hash. Disonante = fallo determinista
+    (DocumentHashMismatchError); idéntico = re-dispatch que converge.
+    """
+    punto_cero = uuid.uuid5(DOCUMENT_POINT_NAMESPACE, f"{document_id}:0")
+    localizado = await vector_repo.locate_point(str(punto_cero))
+    if localizado is None:
+        return
+    _, payload_previo = localizado
+    hash_previo = payload_previo.get("content_hash")
+    if hash_previo != content_hash:
+        raise DocumentHashMismatchError(
+            f"Re-dispatch de '{document_id}' con contenido distinto "
+            f"(hash actual {content_hash[:12]}… ≠ previo {str(hash_previo)[:12]}…): "
+            f"la inmutabilidad es por contenido — deposita la versión nueva "
+            f"con otro document_id."
+        )
+    logger.info(
+        "  [Worker] Re-dispatch idéntico de '%s' (hash %s…): converge sin duplicar",
+        document_id, content_hash[:12],
+    )
+
+
+async def _embed_chunk(llm_client: LLMClient, texto: str, document_id: str, index: int) -> tuple[list, int, str]:
+    """Embedding de un chunk vía gateway LiteLLM (grupo text-embedding, nunca Infinity directo)."""
+    embedding = await llm_client.generate_embedding(
+        EmbeddingRequest(model=TEXT_EMBEDDING_MODEL, input=texto)
+    )
+    vector = embedding.data[0].embedding if embedding.data else None
+    if not vector:
+        raise ValueError(
+            f"Gateway devolvió embedding vacío para el chunk {index} de '{document_id}'."
+        )
+    return vector, embedding.usage.total_tokens, embedding.model
+
+
+async def _upsert_chunk_dual(
+    event_repo: EventRepository,
+    vector_repo: VectorRepository,
+    *,
+    point_id: uuid.UUID,
+    chunk: dict,
+    index: int,
+    total_chunks: int,
+    content_hash: str,
+    document_id: str,
+    ext: str,
+    title: Any,
+    project: Any,
+    domain: DomainType,
+    visibility: Visibility,
+    entity_id: uuid.UUID,
+    owner: str | None,
+    vector: list,
+) -> None:
+    """
+    Upsert dual de un chunk: el Event ES el punto (id = point_id UUIDv5, upsert
+    idempotente por PK) y el vector en Qdrant con el payload compartido de metadatos.
+    """
+    await event_repo.upsert(
+        id=point_id,
+        entity_id=entity_id,
+        content=chunk["text"],
+        domain=domain,
+        visibility=visibility,
+    )
+    await vector_repo.upsert(
+        domain=domain,
+        entity_id=point_id,
+        vector=vector,
+        payload={
+            "tenant_id": str(entity_id),
+            "owner": owner,
+            "content": chunk["text"],
+            "document_id": document_id,
+            "chunk_index": index,
+            "total_chunks": total_chunks,
+            "page": chunk["page"],
+            "ext": ext,
+            "content_hash": content_hash,
+            "title": title,
+            "project": project,
+            "domain": domain.value,
+            "visibility": visibility.value,
+        },
+    )
+
+
+async def handle_vectorize_document_event(task: Task, session: AsyncSession) -> None:
+    """
+    Manejador de ingesta de documentos (ADR-010-004, #140).
+
+    Flujo: leer el archivo del inbox, SHA-256 del contenido (inmutabilidad por
+    contenido: hash disonante = DocumentHashMismatchError, fallo determinista),
+    parseo (PDF por páginas con pypdf; MD/TXT por secciones y párrafos), chunking
+    por ventana fija, embedding por chunk vía gateway LiteLLM y upsert DUAL:
+    Qdrant (point_id UUIDv5 determinista por document_id:chunk_index) + Postgres
+    (un Event por chunk con id = point_id: el evento ES el punto).
+
+    Descompuesto en piezas (review #151): _payload_documento, _leer_archivo_documento,
+    _comprobar_inmutabilidad, _embed_chunk y _upsert_chunk_dual.
+    """
+    task_id = task.id
+    logger.info("  [Worker] Ingeriendo documento para la tarea %s", task_id)
+
+    datos = _payload_documento(task.payload, task_id)
+    document_id = datos["document_id"]
+    ext = datos["ext"]
+
+    # Resolución relacional (mismo patrón que el resto de handlers)
+    stmt = select(Session).where(Session.id == task.session_id)
+    result = await session.execute(stmt)
+    db_session = result.scalar_one_or_none()
+    if not db_session:
+        raise ValueError(
+            f"Inconsistencia relacional fatal: La tarea {task_id} apunta a una "
+            f"sesión inexistente ({task.session_id})."
+        )
+    entity_id = task.entity_id or db_session.entity_id
+    owner = await EntityRepository(session).get_slug(entity_id)
+
+    raw = _leer_archivo_documento(document_id, ext)
+    content_hash = hashlib.sha256(raw).hexdigest()
+
+    qdrant_client = await get_qdrant_client()
+    vector_repo = VectorRepository(client=qdrant_client)
+    event_repo = EventRepository(session)
+    audit_repo = LLMAuditRepository(session)
+    llm_client = LLMClient()
+
+    await _comprobar_inmutabilidad(vector_repo, document_id, content_hash)
+
+    chunks = _parsear_documento(raw, ext)
+    if not chunks:
+        raise ValueError(
+            f"El documento '{document_id}.{ext}' no produjo ningún chunk de texto (vacío tras parseo)."
+        )
+    total_chunks = len(chunks)
+
+    total_tokens = 0
+    modelo_usado = TEXT_EMBEDDING_MODEL
+    try:
+        for index, chunk in enumerate(chunks):
+            point_id = uuid.uuid5(DOCUMENT_POINT_NAMESPACE, f"{document_id}:{index}")
+            vector, tokens, modelo_usado = await _embed_chunk(llm_client, chunk["text"], document_id, index)
+            total_tokens += tokens
+            await _upsert_chunk_dual(
+                event_repo,
+                vector_repo,
+                point_id=point_id,
+                chunk=chunk,
+                index=index,
+                total_chunks=total_chunks,
+                content_hash=content_hash,
+                document_id=document_id,
+                ext=ext,
+                title=datos["title"],
+                project=datos["project"],
+                domain=datos["domain"],
+                visibility=datos["visibility"],
+                entity_id=entity_id,
+                owner=owner,
+                vector=vector,
+            )
+
+        await audit_repo.create(
+            entity_id=entity_id,
+            model_used=modelo_usado,
+            prompt_tokens=total_tokens,
+            completion_tokens=0,
+            total_tokens=total_tokens,
+        )
+        logger.info(
+            "  [Worker] Documento '%s' ingerido: %s chunks, hash %s…",
+            document_id, total_chunks, content_hash[:12],
+        )
+    except ValueError:
+        raise
+    except Exception as execution_error:
+        await session.rollback()
+        logger.error(
+            "  [Worker] Error de ejecución en ingesta de documento (Task %s): %s",
+            task_id, execution_error,
+        )
+        raise
+
+# =====================================================================
 # REGISTRO CENTRAL (Diccionario TASK_REGISTRY)
 # =====================================================================
 
@@ -692,6 +1023,7 @@ TASK_REGISTRY: Dict[TaskType, Any] = {
     TaskType.CONSOLIDATE_MEMORY: handle_consolidate_memory,
     TaskType.VECTORIZE_IMAGE_EVENT: handle_vectorize_image_event,
     TaskType.AMEND_MEMORY_POINT: handle_amend_memory_point,
+    TaskType.VECTORIZE_DOCUMENT_EVENT: handle_vectorize_document_event,
 }
 
 
