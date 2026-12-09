@@ -129,6 +129,7 @@ def _repos_mock(locate_return=None):
     vector_repo.upsert = AsyncMock(return_value="ok")
     event_repo = MagicMock()
     event_repo.create = AsyncMock()
+    event_repo.upsert = AsyncMock()
     audit_repo = MagicMock()
     audit_repo.create = AsyncMock()
     llm = MagicMock()
@@ -160,9 +161,9 @@ async def test_handler_happy_path_txt(tmp_path, monkeypatch):
         await handle_vectorize_document_event(_tarea(), _sesion_mock())
 
     # Upsert dual: 2 chunks → 2 Event (id = UUIDv5 determinista) + 2 upsert
-    assert event_repo.create.await_count == 2
+    assert event_repo.upsert.await_count == 2
     assert vector_repo.upsert.await_count == 2
-    primera = event_repo.create.await_args_list[0].kwargs
+    primera = event_repo.upsert.await_args_list[0].kwargs
     assert primera["id"] == uuid.uuid5(DOCUMENT_POINT_NAMESPACE, f"{DOC_ID}:0")
     assert primera["content"] == "parrafo uno del documento"
     payload_q = vector_repo.upsert.await_args_list[0].kwargs["payload"]
@@ -187,6 +188,7 @@ async def test_handler_hash_disonante_es_fallo_determinista(tmp_path, monkeypatc
             await handle_vectorize_document_event(_tarea(), _sesion_mock())
     assert es_fallo_determinista(exc.value) is True
     vector_repo.upsert.assert_not_awaited()
+    event_repo.upsert.assert_not_awaited()
     event_repo.create.assert_not_awaited()
 
 
@@ -204,7 +206,7 @@ async def test_handler_redispatch_identico_converge(tmp_path, monkeypatch):
         await handle_vectorize_document_event(_tarea(), _sesion_mock())
     # Converge: reescribe los mismos point_id, sin error
     assert vector_repo.upsert.await_count == 1
-    assert event_repo.create.await_count == 1
+    assert event_repo.upsert.await_count == 1
 
 
 @pytest.mark.asyncio

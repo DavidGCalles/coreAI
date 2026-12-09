@@ -4,6 +4,7 @@ from uuid import UUID
 from datetime import datetime, timedelta, timezone
 from sqlalchemy import select, update, or_, extract
 from sqlalchemy.sql import func
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from src.db.database import Base
 from src.db.models import Entity, Session, Message, Task, Event, LLMAudit, TaskStatus
@@ -394,6 +395,19 @@ class TaskRepository(BaseRepository[Task]):
 class EventRepository(BaseRepository[Event]):
     def __init__(self, session: AsyncSession):
         super().__init__(Event, session)
+
+    async def upsert(self, **kwargs: Any) -> None:
+        """
+        Inserto idempotente por PK: INSERT ... ON CONFLICT (id) DO NOTHING.
+
+        El upsert dual del handler de documentos (ADR-010-004, #140) trata
+        al Event como el punto (id = point_id UUIDv5): un re-dispatch
+        idéntico converge a los mismos point_id y el re-insert debe ser un
+        no-op atómico, no un IntegrityError. La atomicidad es la idempotencia
+        (misma doctrina que reinject_failed_task).
+        """
+        stmt = pg_insert(Event).values(**kwargs).on_conflict_do_nothing(index_elements=["id"])
+        await self.session.execute(stmt)
 
     async def list_pending_consolidation(
         self, entity_id: UUID, domain: DomainType, cutoff: datetime

@@ -891,8 +891,11 @@ async def handle_vectorize_document_event(task: Task, session: AsyncSession) -> 
             total_tokens += embedding.usage.total_tokens
 
             # Fuente relacional: el Event ES el punto (id = point_id UUIDv5),
-            # con el texto del chunk como content.
-            await event_repo.create(
+            # con el texto del chunk como content. Upsert idempotente por PK:
+            # en un re-dispatch idéntico el hash converge a los mismos point_id
+            # y el re-insert es no-op atómico (ON CONFLICT DO NOTHING), no un
+            # IntegrityError (fallo visto en el E2E del 9 dic 2026).
+            await event_repo.upsert(
                 id=point_id,
                 entity_id=entity_id,
                 content=chunk["text"],
