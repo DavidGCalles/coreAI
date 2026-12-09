@@ -1,9 +1,10 @@
 """
-Tests unitarios del recall síncrono read-only (ADR-005-002, #37).
+Tests unitarios del recall síncrono read-only (ADR-005-002, #37) con recall
+tipado por search_type (ADR-010-005, #141).
 
 Dos capas, sin BD real: la política (HybridMemoryManager.recall_text /
-recall_image, con gateway y Qdrant mockeados) y la capa fina MCP
-(handle_recall_tool, con el manager mockeado).
+recall_document / recall_image, con gateway y Qdrant mockeados) y la capa
+fina MCP (handle_recall_tool, con el manager mockeado).
 
 Decisiones que estos tests defienden (26 oct):
 - Sweep por el catálogo DomainType + merge global por score + top_k tras
@@ -23,6 +24,15 @@ Titularidad (ADR-012-005, #116):
 - Con filtro A: solo puntos owner=A — el filtro viaja a TODAS las
   colecciones del sweep y a la colección de imágenes (simetría).
 - El hit devuelve el owner del punto: titularidad visible, nunca silenciosa.
+
+Recall tipado (ADR-010-005, #141):
+- Sin search_type el comportamiento es idéntico (default semantic) — test
+  de paridad explícito.
+- search_type=document delega en recall_document: todos los chunks del
+  documento ordenados por chunk_index, sin embed (cero factura, dif-cero).
+- La frontera valida el contrato del search_type ANTES de abrir sesión:
+  document sin document_id, document_id fuera de charset o claves del otro
+  tipo → isError sin sesión.
 """
 
 import base64
@@ -39,6 +49,7 @@ from src.schemas.llm import (
     TEXT_EMBEDDING_MODEL,
 )
 from src.schemas.memory import DomainType
+from src.contracts.search_registry import SearchType
 from src.schemas.recall import (
     MemoryHit,
     RecallImageRequest,
@@ -271,6 +282,74 @@ async def test_recall_text_coleccion_inexistente_suena_antes_de_embeber():
 
 
 # =====================================================================
+# CAPA DE POLÍTICA: recall_document (ADR-010-005, #141)
+# =====================================================================
+
+@pytest.mark.asyncio
+async def test_recall_document_devuelve_chunks_ordenados_por_chunk_index():
+    """
+    DoD del issue #141: search_type=document devuelve TODOS los chunks del
+    documento ordenados por chunk_index, con score=None (sin consulta que
+    puntuar) y document_id/chunk_index visibles en el hit.
+    """
+    vector_repo = AsyncMock()
+    vector_repo.collection_names.return_value = {"document", "conversation", "system"}
+    # Llegan desordenados a propósito: el orden canónico lo pone el manager
+    vector_repo.scroll_documents.return_value = [
+        ("system", "p-2", {"content": "chunk 2", "document_id": "informe", "chunk_index": 2, "project": "elios"}),
+        ("system", "p-0", {"content": "chunk 0", "document_id": "informe", "chunk_index": 0, "project": "elios"}),
+        ("document", "p-1", {"content": "chunk 1", "document_id": "informe", "chunk_index": 1, "project": "elios", "owner": "coreai-worker"}),
+    ]
+    manager, session, audit_repo, llm = _manager(vector_repo, _embedding_response())
+
+    hits = await manager.recall_document("informe", project="elios")
+
+    vector_repo.scroll_documents.assert_awaited_once_with("informe", project="elios", owner=None)
+    assert [hit.chunk_index for hit in hits] == [0, 1, 2]
+    assert [hit.point_id for hit in hits] == ["p-0", "p-1", "p-2"]
+    assert all(hit.score is None for hit in hits)
+    assert all(hit.document_id == "informe" for hit in hits)
+    assert hits[0].content == "chunk 0"
+    assert hits[2].domain == "document"  # cada hit lleva su colección de origen
+    assert hits[1].owner == "coreai-worker"
+    # Sin consulta: el gateway ni se toca, y dif-cero total
+    llm.generate_embedding.assert_not_awaited()
+    _assert_dif_cero(session, audit_repo, vector_repo)
+
+
+@pytest.mark.asyncio
+async def test_recall_document_filtra_owner_y_project():
+    """Los filtros project/owner viajan al scroll, igual que al sweep semántico."""
+    vector_repo = AsyncMock()
+    vector_repo.collection_names.return_value = {"document", "conversation", "system"}
+    vector_repo.scroll_documents.return_value = []
+    manager, session, audit_repo, llm = _manager(vector_repo, _embedding_response())
+
+    hits = await manager.recall_document("informe", project="elios", owner="coreai-worker")
+
+    assert hits == []  # documento sin chunks = lista vacía honesta
+    vector_repo.scroll_documents.assert_awaited_once_with(
+        "informe", project="elios", owner="coreai-worker"
+    )
+    _assert_dif_cero(session, audit_repo, vector_repo)
+
+
+@pytest.mark.asyncio
+async def test_recall_document_coleccion_inexistente_suena():
+    """Mismo criterio que recall_text: colección ausente = MissingCollectionError."""
+    vector_repo = AsyncMock()
+    vector_repo.collection_names.return_value = {"document", "conversation"}  # sin system
+    manager, session, audit_repo, llm = _manager(vector_repo, _embedding_response())
+
+    with pytest.raises(MissingCollectionError) as exc_info:
+        await manager.recall_document("informe")
+
+    assert "system" in str(exc_info.value)
+    vector_repo.scroll_documents.assert_not_awaited()
+    _assert_dif_cero(session, audit_repo, vector_repo)
+
+
+# =====================================================================
 # CAPA DE POLÍTICA: recall_image (identify, superficie simétrica)
 # =====================================================================
 
@@ -446,7 +525,7 @@ async def test_tool_search_context_happy_path(
     assert len(parsed.hits) == 1
     assert parsed.hits[0].domain == "system"
 
-    # Delegación pura: los defaults del schema viajan explícitos al manager
+    # Delegación pura: los defaults del contrato viajan explícitos al manager
     manager.recall_text.assert_awaited_once_with(
         query="memorias del taller",
         project=None,
@@ -454,6 +533,123 @@ async def test_tool_search_context_happy_path(
         top_k=3,
         score_threshold=0.7,
     )
+
+
+@pytest.mark.asyncio
+@patch("src.mcp.tools.recall_tools.LLMClient")
+@patch("src.mcp.tools.recall_tools.HybridMemoryManager")
+@patch("src.mcp.tools.recall_tools.get_qdrant_client", new_callable=AsyncMock)
+@patch("src.mcp.tools.recall_tools.AsyncSessionLocal")
+async def test_tool_search_context_paridad_sin_search_type(
+    mock_session_local, mock_get_qdrant, mock_manager_class, mock_llm_class
+):
+    """
+    DoD de paridad (#141): sin search_type el comportamiento es IDÉNTICO a
+    search_type='semantic' explícito — misma delegación al manager.
+    """
+    mock_session_local.return_value = _SessionCM()
+    manager = AsyncMock()
+    manager.recall_text.return_value = []
+    mock_manager_class.return_value = manager
+
+    await handle_recall_tool("coreai_search_context", {"query": "memorias", "top_k": 2})
+    await handle_recall_tool(
+        "coreai_search_context", {"query": "memorias", "top_k": 2, "search_type": "semantic"}
+    )
+
+    assert manager.recall_text.await_count == 2
+    for call in manager.recall_text.call_args_list:
+        assert call.kwargs == {
+            "query": "memorias",
+            "project": None,
+            "owner": None,
+            "top_k": 2,
+            "score_threshold": 0.7,
+        }
+    manager.recall_document.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@patch("src.mcp.tools.recall_tools.LLMClient")
+@patch("src.mcp.tools.recall_tools.HybridMemoryManager")
+@patch("src.mcp.tools.recall_tools.get_qdrant_client", new_callable=AsyncMock)
+@patch("src.mcp.tools.recall_tools.AsyncSessionLocal")
+async def test_tool_search_context_document_delega_en_recall_document(
+    mock_session_local, mock_get_qdrant, mock_manager_class, mock_llm_class
+):
+    """search_type=document: delega en recall_document, jamas en recall_text."""
+    mock_session_local.return_value = _SessionCM()
+
+    hit = MemoryHit(
+        point_id=DOC_POINT_ID, domain="document", score=None,
+        content="chunk 0 del informe", document_id="informe", chunk_index=0,
+        project="elios", owner=None, session_id=None,
+    )
+    manager = AsyncMock()
+    manager.recall_document.return_value = [hit]
+    mock_manager_class.return_value = manager
+
+    response = await handle_recall_tool("coreai_search_context", {
+        "search_type": "document",
+        "document_id": "informe",
+        "project": "elios",
+    })
+
+    assert response["isError"] is False
+    parsed = RecallResponse.model_validate_json(response["content"][0]["text"])
+    assert len(parsed.hits) == 1
+    assert parsed.hits[0].chunk_index == 0
+    assert parsed.hits[0].document_id == "informe"
+    assert parsed.hits[0].score is None
+
+    manager.recall_document.assert_awaited_once_with(
+        document_id="informe", project="elios", owner=None
+    )
+    manager.recall_text.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@patch("src.mcp.tools.recall_tools.AsyncSessionLocal")
+async def test_tool_search_document_sin_document_id_no_abre_sesion(mock_session_local):
+    """Contrato document exige document_id: sin él, isError ANTES de sesión."""
+    response = await handle_recall_tool("coreai_search_context", {
+        "search_type": "document",
+    })
+    assert response["isError"] is True
+    mock_session_local.assert_not_called()
+
+
+@pytest.mark.asyncio
+@patch("src.mcp.tools.recall_tools.AsyncSessionLocal")
+async def test_tool_search_document_id_fuera_de_charset_no_abre_sesion(mock_session_local):
+    """El charset restringido de la ingesta también rige en el recall."""
+    response = await handle_recall_tool("coreai_search_context", {
+        "search_type": "document",
+        "document_id": "../etc/passwd",
+    })
+    assert response["isError"] is True
+    mock_session_local.assert_not_called()
+
+
+@pytest.mark.asyncio
+@patch("src.mcp.tools.recall_tools.AsyncSessionLocal")
+async def test_tool_search_semantic_rechaza_claves_de_document(mock_session_local):
+    """extra=forbid por tipo: con semantic, document_id es clave fantasma."""
+    response = await handle_recall_tool("coreai_search_context", {
+        "query": "x",
+        "document_id": "informe",
+    })
+    assert response["isError"] is True
+    mock_session_local.assert_not_called()
+
+
+@pytest.mark.asyncio
+@patch("src.mcp.tools.recall_tools.AsyncSessionLocal")
+async def test_tool_search_semantic_sin_query_no_abre_sesion(mock_session_local):
+    """El contrato semantic exige query aunque el envelope la deje opcional."""
+    response = await handle_recall_tool("coreai_search_context", {"top_k": 3})
+    assert response["isError"] is True
+    mock_session_local.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -642,3 +838,20 @@ def test_dod_request_owner_es_opcional_y_retrocompatible():
 
     request = RecallImageRequest.model_validate(base_image)
     assert request.owner is None
+
+
+def test_dod_envelope_search_type_default_semantic_y_retrocompatible():
+    """
+    DoD [ADR-010-005] #141: sin search_type el envelope toma semantic (el
+    comportamiento de siempre); query queda opcional en el envelope porque
+    la obligatoriedad por tipo la fija el contrato de búsqueda en frontera.
+    """
+    request = RecallTextRequest.model_validate({"query": "memorias"})
+    assert request.search_type == SearchType.SEMANTIC
+    assert request.document_id is None
+
+    request_doc = RecallTextRequest.model_validate(
+        {"search_type": "document", "document_id": "informe-2026_q4"}
+    )
+    assert request_doc.search_type == SearchType.DOCUMENT
+    assert request_doc.query is None
