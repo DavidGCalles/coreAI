@@ -14,6 +14,7 @@ Valida:
 - Descripción textual opcional en el contrato de imagen (BUG-009 #84):
   content legible que persiste en el punto y el recall devuelve; sin él,
   el payload actual valida idéntico (retrocompatible).
+- Contrato de documento (ADR-010-002, #138): identificadores, jamás paths.
 """
 
 import base64
@@ -30,6 +31,7 @@ from src.contracts import (
     ContractNotRegisteredError,
     CONTRACT_URI_TEMPLATE,
     ConsolidateMemoryPayload,
+    VectorizeDocumentEventPayload,
     VectorizeEventPayload,
     VectorizeImageEventPayload,
     contract_uri,
@@ -306,6 +308,87 @@ class TestRegistryValidateAmendMemoryPoint:
             )
 
 
+class TestRegistryValidateVectorizeDocumentEvent:
+    """validate() acepta/rechaza el contrato de vectorize_document_event (ADR-010-002, #138).
+
+    El cliente manda IDENTIFICADORES, jamás paths: el path se construye por
+    convención (data/inbox/<document_id>.<ext>) — el path traversal queda
+    excluido por construcción (el charset del document_id no admite '/' ni '.').
+    """
+
+    def test_validate_accepts_canonical_payload(self):
+        """Canon mínimo: solo document_id; defaults materializados (title/ext/project None)."""
+        validated = task_contract_registry.validate(
+            TaskType.VECTORIZE_DOCUMENT_EVENT, {"document_id": "informe-2026_q4"}
+        )
+        assert validated == {
+            "document_id": "informe-2026_q4",
+            "title": None,
+            "ext": None,
+            "project": None,
+            "domain": "system",
+            "visibility": "private",
+        }
+
+    def test_validate_accepts_title_ext_project_domain_visibility(self):
+        validated = task_contract_registry.validate(
+            TaskType.VECTORIZE_DOCUMENT_EVENT,
+            {
+                "document_id": "doc-1",
+                "title": "Informe Q4",
+                "ext": "pdf",
+                "project": "elios-workshop",
+                "domain": "conversation",
+                "visibility": "shared",
+            },
+        )
+        assert validated["document_id"] == "doc-1"
+        assert validated["title"] == "Informe Q4"
+        assert validated["ext"] == "pdf"
+        assert validated["project"] == "elios-workshop"
+        assert validated["domain"] == "conversation"
+        assert validated["visibility"] == "shared"
+
+    def test_validate_rejects_missing_document_id(self):
+        with pytest.raises(ValidationError):
+            task_contract_registry.validate(TaskType.VECTORIZE_DOCUMENT_EVENT, {})
+
+    @pytest.mark.parametrize(
+        "bad",
+        ["", "con/slash", "..", "../etc/passwd", "con espacio", "punto.interno", "a" * 129],
+        ids=["vacio", "slash", "dotdot", "traversal", "espacio", "punto", "129chars"],
+    )
+    def test_validate_rejects_document_id_fuera_de_charset(self, bad):
+        """El charset restringido excluye el path traversal por construcción."""
+        with pytest.raises(ValidationError):
+            task_contract_registry.validate(
+                TaskType.VECTORIZE_DOCUMENT_EVENT, {"document_id": bad}
+            )
+
+    def test_validate_rejects_empty_title(self):
+        with pytest.raises(ValidationError):
+            task_contract_registry.validate(
+                TaskType.VECTORIZE_DOCUMENT_EVENT,
+                {"document_id": "doc-1", "title": ""},
+            )
+
+    def test_validate_rejects_ext_con_punto(self):
+        """La extensión viaja SIN el punto: '.pdf' es forma inválida."""
+        with pytest.raises(ValidationError):
+            task_contract_registry.validate(
+                TaskType.VECTORIZE_DOCUMENT_EVENT,
+                {"document_id": "doc-1", "ext": ".pdf"},
+            )
+
+    def test_validate_rejects_extra_keys(self):
+        """Clave fantasma: no hay base64 de documento en el payload (ADR-010)."""
+        with pytest.raises(ValidationError):
+            task_contract_registry.validate(
+                TaskType.VECTORIZE_DOCUMENT_EVENT,
+                {"document_id": "doc-1", "content_base64": "JVBERi0..."},
+            )
+
+
 class TestFrontierValidaDecodificabilidad:
     """Decodificabilidad de imagen en frontera con Pillow (#61, hallazgo E2E 22 oct).
 
@@ -393,6 +476,7 @@ class TestRegistrySchemaAndList:
         assert task_contract_registry.schema(TaskType.CONSOLIDATE_MEMORY) == ConsolidateMemoryPayload.model_json_schema()
         assert task_contract_registry.schema(TaskType.VECTORIZE_IMAGE_EVENT) == VectorizeImageEventPayload.model_json_schema()
         assert task_contract_registry.schema(TaskType.AMEND_MEMORY_POINT) == AmendMemoryPointPayload.model_json_schema()
+        assert task_contract_registry.schema(TaskType.VECTORIZE_DOCUMENT_EVENT) == VectorizeDocumentEventPayload.model_json_schema()
 
     def test_list_returns_only_contracted_catalog(self):
         """Solo los tipos con lógica real; los stubs no son despachables."""
@@ -401,6 +485,7 @@ class TestRegistrySchemaAndList:
             "consolidate_memory",
             "vectorize_image_event",
             "amend_memory_point",
+            "vectorize_document_event",
         }
 
     def test_schema_of_unregistered_type_raises(self):
@@ -440,6 +525,7 @@ class TestDispatchFrontierContracts:
         assert task_contract_registry.has_contract(TaskType.CONSOLIDATE_MEMORY)
         assert task_contract_registry.has_contract(TaskType.VECTORIZE_IMAGE_EVENT)
         assert task_contract_registry.has_contract(TaskType.AMEND_MEMORY_POINT)
+        assert task_contract_registry.has_contract(TaskType.VECTORIZE_DOCUMENT_EVENT)
 
 
 class TestContractLoader:
