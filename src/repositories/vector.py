@@ -41,7 +41,7 @@ TEXT_VECTOR_DISTANCE = models.Distance.COSINE
 # (ADR-007-002 #50): el universo donde vive todo punto despachable, y la
 # topología garantizada al arranque del worker. El evento de corrección la
 # recorre para localizar un point_id por UUID — la topología es del
-# substrato, no del inquilino: quien corrige aporta el dato (su point_id),
+# substrado, no del inquilino: quien corrige aporta el dato (su point_id),
 # no la plomería (dónde vive).
 REGISTERED_COLLECTIONS = [domain.value for domain in DomainType] + [IMAGE_COLLECTION]
 
@@ -352,6 +352,55 @@ class VectorRepository:
         except Exception as e:
             logger.error("Error consultando la colección %s: %s", collection, e)
             raise
+
+    async def scroll_documents(
+        self,
+        document_id: str,
+        project: str | None = None,
+        owner: str | None = None,
+    ) -> "list[tuple[str, str, dict[str, Any]]]":
+        """
+        Scroll SIN vector de consulta (ADR-010-005, #141): todos los puntos
+        cuyo payload lleva el document_id indicado, recorriendo las
+        colecciones de texto del catálogo DomainType con paginación completa.
+
+        Devuelve (colección, point_id, payload) de cada chunk; ordenar por
+        chunk_index es responsabilidad del llamador (el repositorio es mudo).
+        """
+        must_conditions = [
+            models.FieldCondition(
+                key="document_id",
+                match=models.MatchValue(value=document_id),
+            )
+        ]
+        if project is not None:
+            must_conditions.append(
+                models.FieldCondition(key="project", match=models.MatchValue(value=project))
+            )
+        if owner is not None:
+            must_conditions.append(
+                models.FieldCondition(key="owner", match=models.MatchValue(value=owner))
+            )
+        qdrant_filter = models.Filter(must=must_conditions)
+
+        resultados: "list[tuple[str, str, dict[str, Any]]]" = []
+        for domain in DomainType:
+            collection = domain.value
+            offset = None
+            while True:
+                puntos, offset = await self.client.scroll(
+                    collection_name=collection,
+                    scroll_filter=qdrant_filter,
+                    limit=256,
+                    offset=offset,
+                    with_payload=True,
+                    with_vectors=False,
+                )
+                for punto in puntos:
+                    resultados.append((collection, str(punto.id), dict(punto.payload or {})))
+                if offset is None:
+                    break
+        return resultados
 
     async def delete(self, domain: DomainType, entity_id: uuid.UUID) -> None:
         """Borrado quirúrgico por UUID."""
