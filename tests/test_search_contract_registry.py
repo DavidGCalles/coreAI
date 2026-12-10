@@ -151,7 +151,7 @@ class TestRegistrySchemaListCatalogUri:
         assert search_contract_registry.has_contract(SearchType.DOCUMENT)
 
     def test_unregistered_type_raises(self):
-        """Un registro sin contratoRegisteredError: sin contrato no hay recall tipado."""
+        """Un registro sin contrato lanza SearchContractNotRegisteredError: sin contrato no hay recall tipado."""
         empty = SearchContractRegistry()
         assert not empty.has_contract(SearchType.SEMANTIC)
         with pytest.raises(SearchContractNotRegisteredError):
