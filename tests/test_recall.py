@@ -577,7 +577,7 @@ async def test_tool_search_context_paridad_sin_search_type(
 async def test_tool_search_context_document_delega_en_recall_document(
     mock_session_local, mock_get_qdrant, mock_manager_class, mock_llm_class
 ):
-    """search_type=document: delega en recall_document, jamas en recall_text."""
+    """search_type=document: delega en recall_document, jamás en recall_text."""
     mock_session_local.return_value = _SessionCM()
 
     hit = MemoryHit(
