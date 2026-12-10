@@ -310,7 +310,7 @@ async def test_recall_document_devuelve_chunks_ordenados_por_chunk_index():
     assert all(hit.score is None for hit in hits)
     assert all(hit.document_id == "informe" for hit in hits)
     assert hits[0].content == "chunk 0"
-    assert hits[2].domain == "document"  # cada hit lleva su colección de origen
+    assert [hit.domain for hit in hits] == ["system", "document", "system"]  # cada hit lleva su colección de origen
     assert hits[1].owner == "coreai-worker"
     # Sin consulta: el gateway ni se toca, y dif-cero total
     llm.generate_embedding.assert_not_awaited()
