@@ -7,6 +7,7 @@ de entrada usando Pydantic (src/schemas/tasks.py), y aqui centralizamos
 todos los manejadores de tareas.
 """
 
+import base64
 import hashlib
 import io
 import logging
@@ -202,40 +203,123 @@ async def handle_vectorize_event(task: Task, session: AsyncSession) -> None:
 # =====================================================================
 # HANDLER DE VECTORIZACION DE IMAGENES POR EVENT LANE (ADR-007-003, #61)
 # =====================================================================
+#
+# ADR-010-A-002 (#145): la imagen ingresa por el INBOX (paridad con
+# documentos, addendum #110) — el handler lee data/inbox/<image_id>.<ext>,
+# NO un data URI del payload (la clave `image` murió en el contrato v2,
+# #144). El archivo permanece en el inbox: trazabilidad punto → archivo
+# original. `point_id = task.id` SE MANTIENE: re-dispatch idéntico = tarea
+# nueva = punto nuevo (multiplicidad por diseño: una ráfaga de fotos casi
+# iguales se guarda TODA y densifica el recall).
+#
+# Integridad por contenido: el SHA-256 del archivo es la identidad de la
+# REFERENCIA (image_id), no del punto. Si ya existe un punto con ese
+# image_id cuyo content_hash difiere → ImageHashMismatchError, fallo
+# determinista: jamás se mezcla contenido de dos versiones bajo la misma
+# referencia de trazabilidad.
+
+# MIME type por extensión para construir el data URI que el gateway
+# image-embedding espera (mismo formato que el contrato v1, pero ahora
+# construido en el worker desde el volumen, no transportado por MCP).
+_MIME_POR_EXT_IMAGEN = {
+    "jpg": "image/jpeg",
+    "jpeg": "image/jpeg",
+    "png": "image/png",
+    "webp": "image/webp",
+    "gif": "image/gif",
+    "bmp": "image/bmp",
+}
+
+
+class ImageHashMismatchError(ValueError):
+    """Fallo determinista (ADR-010-A-002, #145): re-dispatch de un image_id
+    cuyo archivo cambió de contenido (hash disonante con el ya registrado en
+    puntos previos). El image_id es referencia de trazabilidad inmutable por
+    contenido: la versión nueva debe entrar con otro image_id."""
+
+
+def _leer_archivo_imagen(image_id: str, ext: str) -> bytes:
+    """
+    Lee el archivo de imagen del volumen (la frontera ya lo validó con el
+    oráculo PIL en el dispatch, #144; si falta ahora es corrupción de cola,
+    fallo determinista). Se accede vía la constante del registro de contratos
+    para que los tests puedan monkeypatchear el inbox.
+    """
+    path = contracts_registry.IMAGE_INBOX_DIR / f"{image_id}.{ext}"
+    try:
+        return path.read_bytes()
+    except OSError as error:
+        raise ValueError(
+            f"La imagen '{path.name}' ya no está en el inbox ({path}): {error}"
+        ) from error
+
+
+async def _comprobar_integridad_imagen(
+    vector_repo: VectorRepository, image_id: str, content_hash: str
+) -> None:
+    """
+    Integridad de la referencia (ADR-010-A-002, #145): si ya existen puntos
+    con este image_id, su content_hash registrado debe coincidir con el del
+    archivo leído. Disonante = ImageHashMismatchError (veneno determinista);
+    idéntico o inexistente = converge (multiplicidad por diseño: cada dispatch
+    crea su propio punto con point_id = task.id, nunca colapsa en uno solo).
+    """
+    existentes = await vector_repo.find_images_by_image_id(image_id)
+    for payload_previo in existentes:
+        hash_previo = payload_previo.get("content_hash")
+        if hash_previo is not None and hash_previo != content_hash:
+            raise ImageHashMismatchError(
+                f"Re-dispatch de '{image_id}' con contenido distinto "
+                f"(hash actual {content_hash[:12]}… ≠ registrado {str(hash_previo)[:12]}…): "
+                f"el image_id es referencia inmutable por contenido — deposita la "
+                f"versión nueva con otro image_id."
+            )
+    if existentes:
+        logger.info(
+            "  [Worker] Re-dispatch de '%s' con hash idéntico (%s…): "
+            "punto nuevo por diseño (multiplicidad, point_id = task.id)",
+            image_id, content_hash[:12],
+        )
+
 
 async def handle_vectorize_image_event(task: Task, session: AsyncSession) -> None:
     """
-    Manejador para tareas de vectorización de imágenes (ADR-007-003, #61).
+    Manejador para tareas de vectorización de imágenes (ADR-007-003, #61;
+    lectura desde el inbox ADR-010-A-002, #145).
 
     Vectorizar = generar el embedding NUMÉRICO de la imagen para búsqueda
     semántica — nada que ver con gráficos vectoriales (SVG/potrace).
 
-    Evento auto-anclado (decisión de David, 22 oct): la tarea de imagen
-    YA es el evento relacional — vive en Postgres, cuelga de una sesión y
-    de un inquilino. La correlación con el registro textual de la misma
-    pieza la da la SESIÓN (mismo session_id), no una referencia encadenada
-    a otra tarea: coreografiar al inquilino desde el core era redundancia
-    pura y el cliente la manejaba fatal. El embedding se consume del
-    GATEWAY LiteLLM (entrada image-embedding, provider infinity — BUG-004
-    #58), nunca de Infinity directo. El vector aterriza en la colección de
-    imágenes (dim 1024 jina-clip-v2, espacio propio — init idempotente del
-    #50) y la imagen en sí NO se persiste: el vector es dato derivado del
-    propio evento.
+    Evento auto-anclado (decisión de David, 22 oct): la tarea de imagen YA es
+    el evento relacional — vive en Postgres, cuelga de una sesión y de un
+    inquilino. La correlación con el registro textual de la misma pieza la da
+    la SESIÓN (mismo session_id). El embedding se consume del GATEWAY LiteLLM
+    (entrada image-embedding, provider infinity — BUG-004 #58), nunca de
+    Infinity directo. El vector aterriza en la colección de imágenes (dim 1024
+    jina-clip-v2, espacio propio — init idempotente del #50).
 
-    Descripción textual legible (BUG-009 #84): el contrato admite un
-    `content` opcional que persiste TAL CUAL en el payload del punto —
-    cero estado de sesión en el cliente, quien registra con descripción
-    la recibe de vuelta en el hit del recall. No se embebe ni crea punto
-    de texto: es la misma simetría de contenido que ya llevan los puntos
-    de texto (el sustrato no piensa la descripción, la transporta).
+    ADR-010-A-002 (#145): la imagen se lee del volumen data/inbox/<image_id>.<ext>
+    (contrato v2, #144 — el data URI murió). El archivo permanece en el inbox:
+    trazabilidad punto → archivo original. El SHA-256 del contenido da la
+    integridad de la referencia: hash disonante sobre un image_id ya registrado
+    = ImageHashMismatchError (veneno determinista). `point_id = task.id` se
+    mantiene: re-dispatch idéntico = punto nuevo (multiplicidad por diseño).
+
+    Descripción textual legible (BUG-009 #84): el contrato admite un `content`
+    opcional que persiste TAL CUAL en el payload del punto — el recall lo
+    devuelve en el hit. No se embebe ni crea punto de texto.
     """
-    logger.info("  [Worker] Vectorizando imagen para la tarea %s", task.id)
+    # Máscara greenlet (lección #61): el rollback expira la instancia task;
+    # capturar task_id ANTES de cualquier await para que el error_trace del DLQ
+    # no quede enmascarado por MissingGreenlet.
+    task_id = task.id
+    logger.info("  [Worker] Vectorizando imagen para la tarea %s", task_id)
 
     payload = task.payload
 
     if not isinstance(payload, dict):
         raise ValueError(
-            f"Payload corrupto para la tarea {task.id}: no es un objeto JSON."
+            f"Payload corrupto para la tarea {task_id}: no es un objeto JSON."
         )
 
     # =================================================================
@@ -247,38 +331,47 @@ async def handle_vectorize_image_event(task: Task, session: AsyncSession) -> Non
 
     if not db_session:
         raise ValueError(
-            f"Inconsistencia relacional fatal: La tarea {task.id} apunta a una "
+            f"Inconsistencia relacional fatal: La tarea {task_id} apunta a una "
             f"sesión inexistente ({task.session_id})."
         )
 
     # Titularidad por registro ([ADR-012-004] #115): el punto queda a nombre
-    # del DESPACHANTE (tasks.entity_id, #113); fallback de legado por sesión
-    # para las tasks pre-familia aún PENDING, documentado.
+    # del DESPACHANTE (tasks.entity_id, #113); fallback de legado por sesión.
     entity_id = task.entity_id or db_session.entity_id
 
     # =================================================================
-    # FASE 2: Extracción Estricta (sin extracción tolerante — ADR-006)
+    # FASE 2: Extracción Estricta (contrato v2, ADR-010-A-001 #144)
     # =================================================================
-    # La frontera ya validó y normalizó el payload contra el contrato
-    # (VectorizeImageEventPayload) en el dispatch. Aquí NO se buscan claves
-    # alternativas: una clave ausente solo puede ser corrupción de cola.
+    # La frontera ya validó y normalizó el payload contra VectorizeImageEventPayload
+    # v2: image_id + ext del inbox (la clave `image` data URI ya no existe,
+    # extra="forbid" la rechaza). Aquí NO se buscan claves alternativas:
+    # una clave ausente solo puede ser corrupción de cola.
     try:
-        image_data_uri = payload["image"]
+        image_id = payload["image_id"]
+        ext = payload["ext"]
         content = payload.get("content")
         project = payload.get("project")
         domain = DomainType(str(payload.get("domain", DomainType.SYSTEM.value)).lower())
         visibility = Visibility(str(payload.get("visibility", Visibility.PRIVATE.value)).lower())
     except (KeyError, ValueError, TypeError) as contract_error:
         raise ValueError(
-            f"El payload de la tarea {task.id} no cumple el contrato "
-            f"vectorize_image_event (image como data URI base64 + content "
-            f"opcional + project opcional + domain + visibility). La frontera "
-            f"ya valida y normaliza la forma en el dispatch: esto solo puede "
-            f"ser corrupción de cola. Detalle: {contract_error}"
+            f"El payload de la tarea {task_id} no cumple el contrato v2 "
+            f"vectorize_image_event (image_id + ext del inbox; la clave 'image' "
+            f"data URI ya no existe). La frontera ya valida y normaliza la forma "
+            f"en el dispatch: esto solo puede ser corrupción de cola. "
+            f"Detalle: {contract_error}"
         ) from contract_error
 
     # =================================================================
-    # FASE 3: Inyección de Dependencias
+    # FASE 3: Lectura del archivo del inbox + SHA-256 (integridad)
+    # =================================================================
+    # La frontera ya validó el archivo con el oráculo PIL (#144); si falta
+    # ahora es corrupción de cola. El hash es la identidad de la REFERENCIA.
+    raw = _leer_archivo_imagen(image_id, ext)
+    content_hash = hashlib.sha256(raw).hexdigest()
+
+    # =================================================================
+    # FASE 4: Inyección de Dependencias
     # =================================================================
     try:
         qdrant_client = await get_qdrant_client()
@@ -288,20 +381,30 @@ async def handle_vectorize_image_event(task: Task, session: AsyncSession) -> Non
         llm_client = LLMClient()
 
         # Owner legible a la escritura ([ADR-012-004] #115): slug de la
-        # entidad titular, join contra el registro (mismo helper del
-        # backfill #116). None honesto para entidades legadas sin slug.
+        # entidad titular, join contra el registro (mismo helper del #116).
         owner = await EntityRepository(session).get_slug(entity_id)
 
+        # Integridad de la referencia ANTES de gastar tokens en el embedding:
+        # hash disonante sobre image_id ya registrado = veneno determinista.
+        await _comprobar_integridad_imagen(vector_repo, image_id, content_hash)
+
         # =================================================================
-        # FASE 4: Embedding vía GATEWAY LiteLLM (entrada image-embedding)
+        # FASE 5: Embedding vía GATEWAY LiteLLM (entrada image-embedding)
         # =================================================================
-        # La legibilidad/decodificación real de la imagen es fallo legítimo
-        # de esta fase (asíncrono), no de contrato: si el data URI no es
-        # decodificable, el modelo de visión lo dirá aquí.
+        # Los bytes del archivo se codifican como data URI base64 para el
+        # gateway (mismo formato que recibía el contrato v1, pero construido
+        # aquí desde el volumen, no transportado por MCP).
+        mime = _MIME_POR_EXT_IMAGEN.get(ext.lower().lstrip("."))
+        if mime is None:
+            raise ValueError(
+                f"La extensión '{ext}' de '{image_id}' no tiene MIME asociado — "
+                f"no es una imagen raster soportada."
+            )
+        data_uri = f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
         response = await llm_client.generate_embedding(
             EmbeddingRequest(
                 model=IMAGE_EMBEDDING_MODEL,
-                input=image_data_uri,
+                input=data_uri,
                 modality="image",
             )
         )
@@ -309,14 +412,13 @@ async def handle_vectorize_image_event(task: Task, session: AsyncSession) -> Non
 
         if not vector:
             raise ValueError(
-                f"El gateway devolvió un embedding vacío para la imagen de la "
-                f"tarea {task.id}: imagen ilegible o corrupta para el modelo de "
-                f"visión, o respuesta del gateway sin datos."
+                f"El gateway devolvió un embedding vacío para la imagen '{image_id}' "
+                f"de la tarea {task_id}: imagen ilegible o corrupta para el modelo "
+                f"de visión, o respuesta del gateway sin datos."
             )
 
         # Telemetría simétrica con el flujo textual: la factura de tokens de
-        # imagen (char-proxy de Infinity, ~2429/imagen COCO) queda en Postgres
-        # además de en Prometheus.
+        # imagen (char-proxy de Infinity, ~2429/imagen COCO) queda en Postgres.
         await audit_repo.create(
             entity_id=entity_id,
             model_used=response.model,
@@ -326,19 +428,13 @@ async def handle_vectorize_image_event(task: Task, session: AsyncSession) -> Non
         )
 
         # =================================================================
-        # FASE 5: Upsert a la colección de imágenes (espacio propio, #50)
+        # FASE 6: Upsert a la colección de imágenes (point_id = task.id)
         # =================================================================
-        # El punto ES la tarea de imagen (idempotencia por re-dispatch:
-        # imágenes distintas = tareas distintas). El payload ancla el
-        # vector a su sesión (la correlación texto↔imagen ES la sesión) y
-        # al proyecto (FR-3 #51: dato del inquilino en el propio evento).
-        # La imagen NO viaja en el payload: el vector es dato derivado.
-        # El content (BUG-009 #84) sí viaja TAL CUAL: clave plana legible,
-        # simétrica con los puntos de texto — el recall la mapea al hit
-        # (presente si se registró, None si no: retrocompatible).
-        # El owner ([ADR-012-004] #115) completa la simetría de identidad
-        # de los puntos de texto: slug legible del titular junto al
-        # tenant_id preexistente (D3: aislamiento ≠ titularidad).
+        # Multiplicidad por diseño (ADR-010-A #110): re-dispatch idéntico =
+        # punto NUEVO (cada tarea de imagen es su propio punto). El payload
+        # añade las claves de trazabilidad del archivo: image_id, ext y
+        # content_hash. El archivo permanece en el inbox (trazabilidad
+        # punto → archivo original); la imagen NO viaja en el payload.
         point_payload = {
             "tenant_id": str(entity_id),
             "session_id": str(task.session_id),
@@ -347,6 +443,9 @@ async def handle_vectorize_image_event(task: Task, session: AsyncSession) -> Non
             "content": content,
             "project": project,
             "owner": owner,
+            "image_id": image_id,
+            "ext": ext,
+            "content_hash": content_hash,
         }
         await vector_repo.upsert_image(
             point_id=task.id,
@@ -356,35 +455,29 @@ async def handle_vectorize_image_event(task: Task, session: AsyncSession) -> Non
 
         logger.info(
             "  [Worker] Vectorización de imagen completada con éxito para la "
-            "tarea %s (sesión %s)",
-            task.id,
-            task.session_id,
+            "tarea %s (image_id '%s', hash %s…, sesión %s)",
+            task_id, image_id, content_hash[:12], task.session_id,
         )
 
     except ValueError as validation_error:
+        # Incluye ImageHashMismatchError (hereda ValueError): fallo de negocio
+        # explícito, sube tal cual al fail_task del worker (trace honesto).
         logger.error(
             "  [Worker] Error de validación en vectorización de imagen (Task %s): %s",
-            task.id,
-            validation_error,
+            task_id, validation_error,
         )
         raise
     except Exception as execution_error:
-        # Fallos de red, gateway LiteLLM, Qdrant o Postgres. Cortafuegos del
-        # flujo textual: nada a medias queda en la transacción.
-        # OJO (hallazgo E2E 22 oct, #61): el rollback EXPIRA la instancia
-        # task — después de él NO se toca task.* en el handler ni en el
-        # worker: leer un atributo de una instancia expirada dispara un
-        # refresh síncrono que, en contexto async, revienta con
-        # greenlet_spawn y enmascara el error real (la tarea queda
-        # huérfana en RUNNING). El id de la tarea lo registra el worker,
-        # que captura task_id ANTES de ejecutar.
+        # Fallos de red, gateway LiteLLM, Qdrant o Postgres. Cortafuegos:
+        # rollback + re-raise. OJO (lección #61): tras el rollback la instancia
+        # task queda expirada — NO se toca task.* aquí, solo task_id (capturado
+        # antes de los awaits).
         await session.rollback()
         logger.error(
-            "  [Worker] Error de ejecución en vectorización de imagen: %s",
-            execution_error,
+            "  [Worker] Error de ejecución en vectorización de imagen (Task %s): %s",
+            task_id, execution_error,
         )
         raise
-
 
 async def handle_consolidate_memory(task: Task, session: AsyncSession) -> None:
     """

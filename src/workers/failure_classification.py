@@ -18,7 +18,7 @@ implementar la lógica "por amor al arte después de un reintento".
 from pydantic import ValidationError
 
 from src.contracts.registry import ContractNotRegisteredError, DocumentInboxError, ImageInboxError
-from src.workers.task_router import DocumentHashMismatchError, MemoryPointNotFoundError
+from src.workers.task_router import DocumentHashMismatchError, ImageHashMismatchError, MemoryPointNotFoundError
 
 # Fallo determinista = no reintentable. Nota: en pydantic v2 ValidationError
 # ya hereda de ValueError — se lista explícito por documentar la frontera de
@@ -47,6 +47,10 @@ FALLOS_DETERMINISTAS: tuple[type[Exception], ...] = (
     # ADR-010-004 (#140): re-dispatch de documento con hash disonante — la
     # inmutabilidad es por contenido (hereda ValueError; se lista explícito).
     DocumentHashMismatchError,
+    # ADR-010-A-002 (#145): re-dispatch de image_id con hash disonante — la
+    # referencia al archivo del inbox es inmutable por contenido (hereda
+    # ValueError; se lista explícito por documentar la frontera).
+    ImageHashMismatchError,
 )
 
 
