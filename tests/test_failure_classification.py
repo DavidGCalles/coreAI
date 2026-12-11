@@ -12,7 +12,7 @@ import httpx
 import pytest
 from pydantic import ValidationError
 
-from src.contracts.registry import ContractNotRegisteredError, DocumentInboxError, VectorizeEventPayload
+from src.contracts.registry import ContractNotRegisteredError, DocumentInboxError, ImageInboxError, VectorizeEventPayload
 from src.workers.failure_classification import es_fallo_determinista
 from src.workers.task_router import DocumentHashMismatchError, MemoryPointNotFoundError
 
@@ -41,6 +41,8 @@ def _error_de_contrato() -> ValidationError:
         MemoryPointNotFoundError("El point_id no existe en ninguna colección registrada"),
         # ADR-010-003: documento del inbox que no pasa la validación de frontera.
         DocumentInboxError("no hay ningún archivo 'doc-1.*' en el inbox"),
+        # ADR-010-A-001: imagen del inbox que no pasa la validación de frontera.
+        ImageInboxError("no hay ningún archivo 'foto-1.*' en el inbox"),
         # ADR-010-004: re-dispatch de documento con hash disonante.
         DocumentHashMismatchError("hash actual aaaa ≠ previo bbbb"),
     ],
@@ -51,6 +53,7 @@ def _error_de_contrato() -> ValidationError:
         "validacion-contrato",
         "punto-inexistente",
         "documento-inbox",
+        "imagen-inbox",
         "hash-disonante",
     ],
 )

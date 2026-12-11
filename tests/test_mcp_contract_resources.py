@@ -202,6 +202,18 @@ class TestReadTaskContractByType:
         assert "content" in schema["properties"]
         assert schema["properties"]["content"]["description"]
 
+    @pytest.mark.asyncio
+    async def test_image_contract_v2_is_published_by_reference(self):
+        """ADR-010-A-001 (#144): el contrato re-publicado documenta la
+        convención del path por image_id y ya NO tiene la clave image — el
+        data URI murió por completo."""
+        result = await read_contract_resource(contract_uri("vectorize_image_event"))
+        schema = json.loads(result.contents[0].text)
+        assert "image_id" in schema["properties"]
+        assert "image_id" in schema.get("required", [])
+        assert "image" not in schema["properties"]
+        assert "image" not in schema.get("required", [])
+
 
 class TestReadSearchContractByType:
     """resources/read por search_type: mismo DoD de igualdad que las tareas."""
