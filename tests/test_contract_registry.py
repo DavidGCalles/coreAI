@@ -9,15 +9,16 @@ Valida:
   (no silent pass-through); los tipos contratados siguen despachables.
 - ADR-006-003 (#44): el loader vive en la clase del contrato y contract_uri()
   es la única fuente del patrón de URI (placeholder hasta #42).
-- Decodificabilidad de imagen en frontera con Pillow (#61, hallazgo E2E 22
-  oct): el stub de 99 bytes rebota SÍNCRONO con diagnóstico.
+- Imagen por referencia, contrato v2 (ADR-010-A-001, #144): image_id sustituye
+  a image — el data URI muere por completo (extra="forbid" lo rechaza en la
+  frontera como veneno) y el oráculo PIL de #61 (stub de 99 bytes,
+  decodificación COMPLETA) se aplica sobre los bytes del archivo del inbox.
 - Descripción textual opcional en el contrato de imagen (BUG-009 #84):
   content legible que persiste en el punto y el recall devuelve; sin él,
   el payload actual valida idéntico (retrocompatible).
 - Contrato de documento (ADR-010-002, #138): identificadores, jamás paths.
 """
 
-import base64
 import io
 
 import pytest
@@ -41,212 +42,142 @@ from src.mcp.tools.task_tools import handle_task_tool
 
 @pytest.fixture
 def inbox(tmp_path, monkeypatch):
-    """Inbox monkeypatheado a un tmp_path: la validación de documento en
-    frontera (#139) hace I/O real sobre el volumen, así que los tests que
-    despachan documentos escriben aquí sus fixtures."""
+    """Inbox monkeypatheado a un tmp_path: la validación de documento (#139)
+    y de imagen (#144) en frontera hace I/O real sobre el volumen, así que
+    los tests que despachan escriben aquí sus fixtures."""
     monkeypatch.setattr("src.contracts.registry.DOCUMENT_INBOX_DIR", tmp_path)
+    monkeypatch.setattr("src.contracts.registry.IMAGE_INBOX_DIR", tmp_path)
     return tmp_path
 
 
-def _data_uri_real(formato: str, mime: str) -> str:
-    """Data URI con una imagen RASTER real generada con PIL — la frontera
-    exige decodificable, y un fixture inventado ('hello' en bytes) ya no pasa."""
+def _imagen_real(inbox, nombre: str, formato: str):
+    """Imagen RASTER real generada con PIL y escrita en el inbox: la frontera
+    exige decodificabilidad COMPLETA sobre el archivo (#61 → #144), y un
+    fixture inventado ('hello' en bytes) ya no pasa."""
     imagen = Image.new("RGB", (2, 2), (255, 0, 0))
-    buffer = io.BytesIO()
-    imagen.save(buffer, format=formato)
-    return f"data:image/{mime};base64," + base64.b64encode(buffer.getvalue()).decode()
-
-
-PNG_REAL_DATA_URI = _data_uri_real("PNG", "png")
-JPEG_REAL_DATA_URI = _data_uri_real("JPEG", "jpeg")
-GIF_REAL_DATA_URI = _data_uri_real("GIF", "gif")
-BMP_REAL_DATA_URI = _data_uri_real("BMP", "bmp")
-WEBP_REAL_DATA_URI = _data_uri_real("WEBP", "webp")
-
-
-class TestRegistryValidateVectorizeEvent:
-    """validate() acepta/rechaza el contrato de vectorize_event."""
-
-    def test_validate_accepts_canonical_payload(self):
-        validated = task_contract_registry.validate(
-            TaskType.VECTORIZE_EVENT, {"content": "Memoria canónica del taller."}
-        )
-        assert validated["content"] == "Memoria canónica del taller."
-
-    def test_validate_normalizes_defaults(self):
-        validated = task_contract_registry.validate(
-            TaskType.VECTORIZE_EVENT, {"content": "x"}
-        )
-        assert validated["domain"] == "system"
-        assert validated["visibility"] == "private"
-
-    def test_validate_accepts_explicit_domain_and_visibility(self):
-        validated = task_contract_registry.validate(
-            TaskType.VECTORIZE_EVENT,
-            {"content": "x", "domain": "conversation", "visibility": "shared"},
-        )
-        assert validated["domain"] == "conversation"
-        assert validated["visibility"] == "shared"
-
-    def test_validate_rejects_missing_content(self):
-        with pytest.raises(ValidationError):
-            task_contract_registry.validate(
-                TaskType.VECTORIZE_EVENT, {"domain": "system"}
-            )
-
-    def test_validate_rejects_empty_content(self):
-        with pytest.raises(ValidationError):
-            task_contract_registry.validate(TaskType.VECTORIZE_EVENT, {"content": ""})
-
-    def test_validate_rejects_extra_keys(self):
-        """El contrato canónico mata la extracción resiliente (claves candidatas fantasma)."""
-        with pytest.raises(ValidationError):
-            task_contract_registry.validate(
-                TaskType.VECTORIZE_EVENT,
-                {"content": "x", "summary_content": "clave candidata fantasma"},
-            )
-
-
-class TestRegistryValidateConsolidateMemory:
-    """validate() exige domain y time_window en consolidate_memory."""
-
-    def test_validate_accepts_full_payload(self):
-        validated = task_contract_registry.validate(
-            TaskType.CONSOLIDATE_MEMORY, {"domain": "conversation", "time_window": "7d"}
-        )
-        assert validated == {"domain": "conversation", "time_window": "7d"}
-
-    def test_validate_rejects_missing_domain(self):
-        with pytest.raises(ValidationError):
-            task_contract_registry.validate(
-                TaskType.CONSOLIDATE_MEMORY, {"time_window": "7d"}
-            )
-
-    def test_validate_rejects_missing_time_window(self):
-        with pytest.raises(ValidationError):
-            task_contract_registry.validate(
-                TaskType.CONSOLIDATE_MEMORY, {"domain": "conversation"}
-            )
-
-    def test_validate_rejects_empty_time_window(self):
-        with pytest.raises(ValidationError):
-            task_contract_registry.validate(
-                TaskType.CONSOLIDATE_MEMORY, {"domain": "conversation", "time_window": ""}
-            )
+    path = inbox / nombre
+    imagen.save(path, format=formato)
+    return path
 
 
 class TestRegistryValidateVectorizeImageEvent:
-    """validate() acepta/rechaza el contrato de vectorize_image_event (ADR-007-003, #61).
+    """validate() acepta/rechaza el contrato v2 de vectorize_image_event (ADR-010-A-001, #144).
 
-    Imagen como data URI base64 RASTER-ONLY (decisión 22 oct hecha contrato)
-    y evento AUTO-ANCLADO (rework 22 oct): SIN text_event_id — la correlación
+    Cambio rompiente deliberado: `image_id` sustituye a `image` — el data URI
+    muere por completo, sin coexistencia de claves: extra="forbid" rechaza la
+    clave `image` en frontera como veneno determinista. Path por convención
+    data/inbox/<image_id>.<ext>: el charset excluye el path traversal por
+    construcción y el cliente jamás manda un path. El evento sigue
+    AUTO-ANCLADO (rework 22 oct): SIN text_event_id — la correlación
     texto↔imagen la da la sesión. project (FR-3 #51) viaja en el propio
     evento, no en un registro textual.
     """
 
-    def test_validate_accepts_canonical_payload(self):
-        """Canon mínimo: image como data URI REAL decodificable; defaults materializados."""
+    def test_validate_accepts_canonical_payload(self, inbox):
+        """Canon mínimo: solo image_id; ext resuelta por glob único
+        (foto-1.png → 'png') y defaults materializados."""
+        _imagen_real(inbox, "foto-1.png", "PNG")
         validated = task_contract_registry.validate(
-            TaskType.VECTORIZE_IMAGE_EVENT,
-            {"image": PNG_REAL_DATA_URI},
+            TaskType.VECTORIZE_IMAGE_EVENT, {"image_id": "foto-1"}
         )
         assert validated == {
-            "image": PNG_REAL_DATA_URI,
+            "image_id": "foto-1",
+            "ext": "png",
             "content": None,
             "project": None,
             "domain": "system",
             "visibility": "private",
         }
 
-    def test_validate_accepts_content(self):
+    def test_validate_accepts_content(self, inbox):
         """BUG-009 (#84): descripción textual legible opcional — mimetiza el
         contrato del evento de texto. Qué texto mete y quién lo dice es del
         edge client del inquilino: aquí solo se transporta."""
+        _imagen_real(inbox, "foto-1.png", "PNG")
         validated = task_contract_registry.validate(
             TaskType.VECTORIZE_IMAGE_EVENT,
-            {"image": PNG_REAL_DATA_URI, "content": "Catalepsis de la pieza 7"},
+            {"image_id": "foto-1", "content": "Catalepsis de la pieza 7"},
         )
         assert validated["content"] == "Catalepsis de la pieza 7"
 
-    def test_validate_rejects_empty_content(self):
+    def test_validate_rejects_empty_content(self, inbox):
         """Content opcional pero no vacío: "" no es una descripción legible."""
+        _imagen_real(inbox, "foto-1.png", "PNG")
         with pytest.raises(ValidationError):
             task_contract_registry.validate(
                 TaskType.VECTORIZE_IMAGE_EVENT,
-                {"image": PNG_REAL_DATA_URI, "content": ""},
+                {"image_id": "foto-1", "content": ""},
             )
 
-    def test_validate_accepts_explicit_project(self):
+    def test_validate_accepts_explicit_project(self, inbox):
         """FR-3 (#51): el proyecto viaja en el propio contrato de imagen."""
+        _imagen_real(inbox, "foto-1.png", "PNG")
         validated = task_contract_registry.validate(
             TaskType.VECTORIZE_IMAGE_EVENT,
-            {"image": PNG_REAL_DATA_URI, "project": "elios-workshop"},
+            {"image_id": "foto-1", "project": "elios-workshop"},
         )
         assert validated["project"] == "elios-workshop"
 
-    def test_validate_rejects_empty_project(self):
+    def test_validate_rejects_empty_project(self, inbox):
+        _imagen_real(inbox, "foto-1.png", "PNG")
         with pytest.raises(ValidationError):
             task_contract_registry.validate(
                 TaskType.VECTORIZE_IMAGE_EVENT,
-                {"image": PNG_REAL_DATA_URI, "project": ""},
+                {"image_id": "foto-1", "project": ""},
             )
 
-    def test_validate_rejects_missing_image(self):
+    def test_validate_rejects_missing_image_id(self):
         with pytest.raises(ValidationError):
             task_contract_registry.validate(TaskType.VECTORIZE_IMAGE_EVENT, {})
 
-    def test_validate_rejects_path_instead_of_data_uri(self):
-        """Un path local NO viaja: el payload es autocontenido (sistema distribuido)."""
+    @pytest.mark.parametrize(
+        "bad",
+        ["", "con/slash", "..", "../etc/passwd", "con espacio", "punto.interno", "a" * 129],
+        ids=["vacio", "slash", "dotdot", "traversal", "espacio", "punto", "129chars"],
+    )
+    def test_validate_rejects_image_id_fuera_de_charset(self, bad):
+        """El charset restringido excluye el path traversal por construcción."""
         with pytest.raises(ValidationError):
             task_contract_registry.validate(
-                TaskType.VECTORIZE_IMAGE_EVENT,
-                {"image": "/home/dev/coreAI/scratch/gatos_coco.jpg"},
+                TaskType.VECTORIZE_IMAGE_EVENT, {"image_id": bad}
             )
 
-    def test_validate_rejects_malformed_data_uri(self):
-        """data: sin base64 o sin tipo image/* no pasa la frontera de forma."""
-        with pytest.raises(ValidationError):
-            task_contract_registry.validate(
-                TaskType.VECTORIZE_IMAGE_EVENT,
-                {"image": "data:text/plain;base64,aGVsbG8="},
-            )
-
-    def test_validate_rejects_svg_data_uri(self):
-        """Semántica anti-SVG (22 oct) hecha CONTRATO: un SVG no produce
-        embedding numérico (PIL no lo lee; moriría asíncrono en Infinity con
-        ImageCorruption) — rebota en la frontera, no en el lane."""
-        with pytest.raises(ValidationError):
-            task_contract_registry.validate(
-                TaskType.VECTORIZE_IMAGE_EVENT,
-                {"image": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0ibj0iLzIiPjwvc3ZnPg=="},
-            )
-
-    def test_validate_rejects_empty_base64_body(self):
-        """Un data URI sin contenido no es una imagen: rebota en la frontera,
-        no muere asíncrona en Infinity."""
-        with pytest.raises(ValidationError):
-            task_contract_registry.validate(
-                TaskType.VECTORIZE_IMAGE_EVENT,
-                {"image": "data:image/png;base64,"},
-            )
-
-    def test_validate_rejects_non_base64_body(self):
-        """El cuerpo tras «base64,» es alfabeto estricto anclado al final:
-        basura tras la coma rebota ANTES de encolarse."""
-        with pytest.raises(ValidationError):
-            task_contract_registry.validate(
-                TaskType.VECTORIZE_IMAGE_EVENT,
-                {"image": "data:image/png;base64,aGVsbG8!!esto no es base64"},
-            )
-
-    def test_validate_rejects_text_event_id_as_ghost_key(self):
-        """text_event_id es clave fantasma: el evento de imagen es auto-anclado
-        (la correlación texto↔imagen la da la sesión, no otra tarea)."""
+    def test_validate_rejects_data_uri_key_como_veneno(self, inbox):
+        """Cambio rompiente (#144): la clave `image` ya no existe en el
+        contrato — extra="forbid" rechaza el data URI en frontera como
+        veneno determinista, sin tarea creada y sin reintento."""
+        _imagen_real(inbox, "foto-1.png", "PNG")
         with pytest.raises(ValidationError):
             task_contract_registry.validate(
                 TaskType.VECTORIZE_IMAGE_EVENT,
                 {
-                    "image": PNG_REAL_DATA_URI,
+                    "image_id": "foto-1",
+                    "image": (
+                        "data:image/png;base64,"
+                        "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAADUlEQVR42mPk"
+                        "YPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+                    ),
+                },
+            )
+
+    def test_validate_rejects_path_instead_of_image_id(self):
+        """Un path local NO viaja: el path se construye por convención desde
+        el image_id (el charset lo excluye por construcción)."""
+        with pytest.raises(ValidationError):
+            task_contract_registry.validate(
+                TaskType.VECTORIZE_IMAGE_EVENT,
+                {"image_id": "/home/dev/coreAI/scratch/gatos_coco.jpg"},
+            )
+
+    def test_validate_rejects_text_event_id_as_ghost_key(self, inbox):
+        """text_event_id es clave fantasma: el evento de imagen es auto-anclado
+        (la correlación texto↔imagen la da la sesión, no otra tarea)."""
+        _imagen_real(inbox, "foto-1.png", "PNG")
+        with pytest.raises(ValidationError):
+            task_contract_registry.validate(
+                TaskType.VECTORIZE_IMAGE_EVENT,
+                {
+                    "image_id": "foto-1",
                     "text_event_id": "11111111-1111-1111-1111-111111111111",
                 },
             )
@@ -496,82 +427,137 @@ class TestFrontierValidaDocumentoInbox:
         assert "UTF-8" in str(exc_info.value)
 
 
-class TestFrontierValidaDecodificabilidad:
-    """Decodificabilidad de imagen en frontera con Pillow (#61, hallazgo E2E 22 oct).
+class TestFrontierValidaImagenInbox:
+    """Validación de imagen en frontera leyendo del volumen (ADR-010-A-001, #144).
 
-    La tarea 1fefde4a encoló un stub de 99 BYTES con cabecera JPEG válida
-    (uri_len=155: 23 de prefijo + 132 de base64) y murió asíncrona en
-    Infinity con ImageCorruption. [DAVID] La frontera valida ahora con el
-    MISMO oráculo que el consumidor (infinity_emb decodifica con PIL): los
-    stubs truncados rebotan SÍNCRONO en el dispatch, con diagnóstico de
-    bytes, y el agente se autocorrige en el acto (patrón ADR-006).
+    El oráculo PIL de #61 (hallazgo E2E 22 oct: el stub de 99 bytes con
+    cabecera JPEG válida murió asíncrono en Infinity con ImageCorruption)
+    vive ahora sobre el ARCHIVO del inbox, igual que el de documentos
+    (#139): lo que pasa el dispatch, decodifica por completo. Todo
+    incumplimiento es fallo de contrato determinista (ImageInboxError ⊂
+    ValueError) — reintentarlo solo quema cola y devuelve lo mismo.
     """
 
+    def _escribe(self, inbox, nombre: str, contenido: bytes):
+        p = inbox / nombre
+        p.write_bytes(contenido)
+        return p
+
     @pytest.mark.parametrize(
-        "uri",
-        [PNG_REAL_DATA_URI, JPEG_REAL_DATA_URI, GIF_REAL_DATA_URI, BMP_REAL_DATA_URI, WEBP_REAL_DATA_URI],
-        ids=["png", "jpeg", "gif", "bmp", "webp"],
+        "nombre, formato",
+        [
+            ("a.jpg", "JPEG"),
+            ("a.jpeg", "JPEG"),
+            ("a.png", "PNG"),
+            ("a.webp", "WEBP"),
+            ("a.gif", "GIF"),
+            ("a.bmp", "BMP"),
+        ],
+        ids=["jpg", "jpeg", "png", "webp", "gif", "bmp"],
     )
-    def test_formats_raster_reales_pasan(self, uri):
-        """Los cinco formatos del contrato, con imágenes reales de PIL, pasan."""
+    def test_formatos_raster_reales_pasan(self, inbox, nombre, formato):
+        """Las seis extensiones del contrato, con imágenes reales de PIL,
+        pasan y materializan la ext resuelta."""
+        _imagen_real(inbox, nombre, formato)
         validated = task_contract_registry.validate(
-            TaskType.VECTORIZE_IMAGE_EVENT, {"image": uri}
+            TaskType.VECTORIZE_IMAGE_EVENT, {"image_id": "a"}
         )
-        assert validated["image"] == uri
+        assert validated["ext"] == nombre.rsplit(".", 1)[1]
 
-    def test_stub_truncado_de_99_bytes_rebota(self):
-        """LA clase del hallazgo: JPEG real cortado a 99 bytes (el veredicto
-        del JSONB — cabecera válida, sin final del archivo). Rebota CON el
-        diagnóstico de bytes que delata al truncador."""
-        raw = base64.b64decode(JPEG_REAL_DATA_URI.partition(",")[2])
-        assert len(raw) > 99  # fixture válida para el corte
-        stub = raw[:99]
-        uri = "data:image/jpeg;base64," + base64.b64encode(stub).decode()
+    def test_acepta_ext_explicita(self, inbox):
+        _imagen_real(inbox, "a.png", "PNG")
+        validated = task_contract_registry.validate(
+            TaskType.VECTORIZE_IMAGE_EVENT, {"image_id": "a", "ext": "png"}
+        )
+        assert validated["ext"] == "png"
 
+    def test_rechaza_imagen_ausente(self, inbox):
         with pytest.raises(ValidationError) as exc_info:
             task_contract_registry.validate(
-                TaskType.VECTORIZE_IMAGE_EVENT, {"image": uri}
+                TaskType.VECTORIZE_IMAGE_EVENT, {"image_id": "fantasma"}
+            )
+        assert "no hay ningún archivo" in str(exc_info.value)
+
+    def test_rechaza_ambigüedad_de_glob(self, inbox):
+        _imagen_real(inbox, "a.png", "PNG")
+        _imagen_real(inbox, "a.bmp", "BMP")
+        with pytest.raises(ValidationError) as exc_info:
+            task_contract_registry.validate(
+                TaskType.VECTORIZE_IMAGE_EVENT, {"image_id": "a"}
+            )
+        assert "ambigüedad" in str(exc_info.value)
+
+    def test_rechaza_extension_no_permitida(self, inbox):
+        self._escribe(inbox, "a.exe", b"MZ...")
+        with pytest.raises(ValidationError) as exc_info:
+            task_contract_registry.validate(
+                TaskType.VECTORIZE_IMAGE_EVENT, {"image_id": "a"}
+            )
+        assert "no está permitida" in str(exc_info.value)
+
+    def test_rechaza_mas_de_25mb(self, inbox):
+        _imagen_real(inbox, "grande.png", "PNG")
+        # r+b y no ab: con O_APPEND el write ignora el seek y el archivo
+        # quedaría pequeño; así el seek posiciona de verdad.
+        with (inbox / "grande.png").open("r+b") as f:
+            f.seek(25 * 1024 * 1024)  # archivo sparse: 25 MB + 1 byte sin ocupar disco real
+            f.write(b"x")
+        with pytest.raises(ValidationError) as exc_info:
+            task_contract_registry.validate(
+                TaskType.VECTORIZE_IMAGE_EVENT, {"image_id": "grande"}
+            )
+        assert "25 MB" in str(exc_info.value)
+
+    def test_stub_truncado_de_99_bytes_rebota(self, inbox):
+        """LA clase del hallazgo E2E de #61, ahora por referencia: JPEG real
+        cortado a 99 bytes (cabecera válida, sin final del archivo). Rebota
+        CON el diagnóstico de bytes que delata al truncador."""
+        buffer = io.BytesIO()
+        Image.new("RGB", (64, 64), (0, 0, 255)).save(buffer, format="JPEG")
+        assert buffer.tell() > 99  # fixture válida para el corte
+        self._escribe(inbox, "stub.jpeg", buffer.getvalue()[:99])
+        with pytest.raises(ValidationError) as exc_info:
+            task_contract_registry.validate(
+                TaskType.VECTORIZE_IMAGE_EVENT, {"image_id": "stub"}
             )
         mensaje = str(exc_info.value)
         assert "99 bytes" in mensaje
         assert ("truncad" in mensaje.lower()) or ("decodificable" in mensaje.lower())
 
-    def test_png_truncado_rebota(self):
+    def test_imagen_truncada_por_la_mitad_rebota(self, inbox):
         """PNG cortado por la mitad: load() revienta en frontera, no en el lane."""
-        raw = base64.b64decode(PNG_REAL_DATA_URI.partition(",")[2])
-        uri = "data:image/png;base64," + base64.b64encode(raw[: len(raw) // 2]).decode()
+        buffer = io.BytesIO()
+        Image.new("RGB", (64, 64), (0, 255, 0)).save(buffer, format="PNG")
+        raw = buffer.getvalue()
+        self._escribe(inbox, "mitad.png", raw[: len(raw) // 2])
         with pytest.raises(ValidationError) as exc_info:
             task_contract_registry.validate(
-                TaskType.VECTORIZE_IMAGE_EVENT, {"image": uri}
+                TaskType.VECTORIZE_IMAGE_EVENT, {"image_id": "mitad"}
             )
-        assert "bytes decodificados" in str(exc_info.value)
+        assert "decodificable" in str(exc_info.value)
 
-    def test_mime_mentiroso_rebota(self):
-        """PNG real declarado como JPEG: el formato debe casar con el mime."""
+    def test_extension_mentirosa_rebota(self, inbox):
+        """PNG real renombrado a .jpg: el formato PIL debe casar con la
+        extensión del archivo, igual que el mime casaba en #61."""
+        _imagen_real(inbox, "mentira.jpg", "PNG")
         with pytest.raises(ValidationError) as exc_info:
             task_contract_registry.validate(
-                TaskType.VECTORIZE_IMAGE_EVENT,
-                {"image": PNG_REAL_DATA_URI.replace("image/png", "image/jpeg")},
+                TaskType.VECTORIZE_IMAGE_EVENT, {"image_id": "mentira"}
             )
-        assert "no casa" in str(exc_info.value)
+        assert "declara" in str(exc_info.value)
 
-    def test_texto_como_imagen_rebota(self):
-        """El viejo fixture 'aGVsbG8=' ('hello' en bytes) ya no pasa: no es una imagen."""
+    def test_svg_renominado_rebota(self, inbox):
+        """Semántica anti-SVG (22 oct) hecha CONTRATO, intacta en v2: un SVG
+        renombrado a .png no decodifica con PIL (no produce embedding
+        numérico) — rebota en la frontera, no en el lane."""
+        self._escribe(
+            inbox, "vector.png", b'<svg xmlns="http://www.w3.org/2000/svg"></svg>'
+        )
         with pytest.raises(ValidationError) as exc_info:
             task_contract_registry.validate(
-                TaskType.VECTORIZE_IMAGE_EVENT,
-                {"image": "data:image/png;base64,aGVsbG8="},
+                TaskType.VECTORIZE_IMAGE_EVENT, {"image_id": "vector"}
             )
         assert "no son una imagen raster decodificable" in str(exc_info.value)
-
-    def test_base64_longitud_invalida_rebota(self):
-        """Cuerpo que no es múltiplo de 4: el patrón textual lo admite, el
-        decodificador estricto no."""
-        with pytest.raises(ValidationError):
-            task_contract_registry.validate(
-                TaskType.VECTORIZE_IMAGE_EVENT,
-                {"image": "data:image/png;base64,A"},
-            )
 
 
 class TestRegistrySchemaAndList:

@@ -8,14 +8,12 @@ catalog(). Regla estructural: ningún tipo es despachable sin contrato registrad
 Racional y decisiones: ADR-006 (docs/adr/006-mcp-contracts.md) y PR #52.
 """
 
-import base64
-import binascii
 import inspect
 import io
 from pathlib import Path
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from typing import Any
 
 from PIL import Image
@@ -97,18 +95,26 @@ class ConsolidateMemoryPayload(TaskPayloadContract):
     )
 
 
-# --- Validación de decodificabilidad de imagen en frontera (#61) ---
+# --- Imagen por referencia: contrato v2 (ADR-010-A-001, #144) ---
 #
-# Hallazgo E2E: un stub de 99 bytes con cabecera JPEG válida pasó el patrón
-# textual y murió asíncrono en Infinity con ImageCorruption. Orden de David:
-# la frontera también valida la decodificabilidad, con Pillow — el mismo
-# oráculo que infinity_emb, así lo que pasa el dispatch es embeddeable por
-# construcción. Un parser manual de marcadores fue descartado: rebotaba
-# JPEGs legítimos.
+# Cambio rompiente deliberado del addendum ADR-010-A (#110): sin coexistencia
+# de claves — el data URI muere por completo. La imagen ingresa por el inbox
+# igual que los documentos (montaje ADR-010-001, #137): el cliente deposita en
+# data/inbox/ y despacha SOLO con image_id; el transporte MCP nunca vuelve a
+# llevar bytes de imagen. La clave `image` desaparece del contrato y
+# extra="forbid" la rechaza en frontera como veneno determinista. El oráculo
+# PIL de #61 vive ahora sobre los bytes leídos del archivo del volumen.
 
-_FORMATO_PIL_POR_MIME = {
-    "jpeg": "JPEG",
+IMAGE_ID_PATTERN = r"^[A-Za-z0-9_-]{1,128}$"
+IMAGE_EXT_PATTERN = r"^[A-Za-z0-9]{1,10}$"
+
+IMAGE_INBOX_DIR = Path("/data/inbox")  # convención fija (ADR-010-001): ./data:/data
+IMAGE_ALLOWED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"}
+IMAGE_MAX_BYTES = 25 * 1024 * 1024  # 25 MB
+
+_FORMATO_PIL_POR_EXT = {
     "jpg": "JPEG",
+    "jpeg": "JPEG",
     "png": "PNG",
     "webp": "WEBP",
     "gif": "GIF",
@@ -116,18 +122,21 @@ _FORMATO_PIL_POR_MIME = {
 }
 
 
-def _validar_imagen_raster(data_uri: str) -> str | None:
-    """Valida que el data URI lleve una imagen raster decodificable COMPLETA.
+class ImageInboxError(ValueError):
+    """Fallo determinista de frontera: la imagen referenciada no pasa la
+    validación del inbox (ADR-010-A-001, #144). Hereda ValueError → ya es fallo
+    determinista en failure_classification (allí se lista explícito)."""
 
-    Devuelve None si los bytes decodifican con PIL y el formato casa con el
-    mime declarado; si no, un mensaje de diagnóstico para el error de contrato.
+
+def _validar_imagen_raster(raw: bytes, formato_esperado: str) -> str | None:
+    """Valida que los bytes lleven una imagen raster decodificable COMPLETA
+    (oráculo #61: el mismo PIL que infinity_emb, así lo que pasa el dispatch
+    es embeddeable por construcción) y que el formato PIL case con la
+    extensión del archivo.
+
+    Devuelve None si los bytes decodifican por completo; si no, un mensaje
+    de diagnóstico para el error de contrato.
     """
-    cabecera, _, cuerpo = data_uri.partition(",")
-    mime = cabecera.removeprefix("data:image/").removesuffix(";base64")
-    try:
-        raw = base64.b64decode(cuerpo, validate=True)
-    except (binascii.Error, ValueError) as error:
-        return f"el cuerpo base64 no decodifica ({error}) — data URI corrupto"
     try:
         with Image.open(io.BytesIO(raw)) as imagen:
             # load() fuerza la decodificación COMPLETA: un archivo truncado
@@ -138,38 +147,134 @@ def _validar_imagen_raster(data_uri: str) -> str | None:
         # UnidentifiedImageError / OSError("image file is truncated") /
         # DecompressionBombError: nada de esto es embeddeable.
         return (
-            f"los {len(raw)} bytes decodificados no son una imagen raster "
+            f"los {len(raw)} bytes leídos no son una imagen raster "
             f"decodificable ({type(error).__name__}: {error}) — imagen corrupta "
             f"o truncada (stub), no un archivo completo"
         )
-    if formato != _FORMATO_PIL_POR_MIME.get(mime):
+    if formato != formato_esperado:
         return (
-            f"el mime declarado ({mime}) no casa con el contenido real "
-            f"({formato or 'desconocido'})"
+            f"la extensión declara {formato_esperado} pero el contenido real "
+            f"es {formato or 'desconocido'} — el archivo está mal renombrado"
         )
     return None
 
 
-class VectorizeImageEventPayload(TaskPayloadContract):
-    """Contrato de `vectorize_image_event`: vectoriza una imagen raster = genera su embedding numérico para búsqueda semántica (nada que ver con gráficos vectoriales/SVG — raster-only). La imagen viaja como data URI base64, autocontenida, y se valida decodificable y completa en el dispatch. Puede llevar `content`: una descripción textual legible que persiste en el payload del punto y el recall devuelve en el hit (BUG-009 #84 — campo genérico de la memoria multimodal, mimetiza el contrato del evento de texto; qué texto mete y quién lo dice es del edge client del inquilino)."""
+def _validar_imagen_inbox(
+    image_id: str, ext: str | None, inbox_dir: Path | None = None
+) -> tuple[str | None, str | None]:
+    """Oráculo de imagen en frontera: resuelve el archivo en el inbox por
+    convención (data/inbox/<image_id>.<ext>) y valida existencia, extensión
+    permitida, tamaño máximo y decodificabilidad COMPLETA con PIL sobre los
+    bytes leídos del archivo (reutiliza el oráculo #61).
 
-    image: str = Field(
+    Devuelve (mensaje_de_error, ext_resuelta): error None si todo pasa, y la
+    extensión resuelta (materializada cuando el payload no la traía y el glob
+    fue único) para que el contrato la normalice.
+    """
+    inbox = inbox_dir if inbox_dir is not None else IMAGE_INBOX_DIR
+
+    # Resolución del archivo: ext explícita o glob único sobre <image_id>.*
+    if ext is not None:
+        candidatos = [inbox / f"{image_id}.{ext}"]
+        if not candidatos[0].is_file():
+            return (
+                f"la imagen '{image_id}.{ext}' no existe en el inbox "
+                f"({inbox}) — deposita el archivo antes de despachar",
+                None,
+            )
+    else:
+        encontrados = sorted(inbox.glob(f"{image_id}.*")) if inbox.is_dir() else []
+        if not encontrados:
+            return (
+                f"no hay ningún archivo '{image_id}.*' en el inbox ({inbox}) "
+                f"— deposita la imagen antes de despachar",
+                None,
+            )
+        if len(encontrados) > 1:
+            nombres = ", ".join(p.name for p in encontrados)
+            return (
+                f"ambigüedad de extensión para '{image_id}': hay {len(encontrados)} "
+                f"archivos ({nombres}) — manda 'ext' explícito en el payload",
+                None,
+            )
+        candidatos = encontrados
+
+    path = candidatos[0]
+    ext_resuelta = path.suffix.lstrip(".").lower() or None
+
+    # Extensión permitida
+    if path.suffix.lower() not in IMAGE_ALLOWED_EXTENSIONS:
+        return (
+            f"la extensión '{path.suffix}' de '{path.name}' no está permitida "
+            f"(permitidas: {', '.join(sorted(IMAGE_ALLOWED_EXTENSIONS))})",
+            None,
+        )
+
+    # Tamaño máximo (25 MB)
+    try:
+        size = path.stat().st_size
+    except OSError as error:
+        return f"no se pudo leer el tamaño de '{path.name}' ({error})", None
+    if size > IMAGE_MAX_BYTES:
+        return (
+            f"'{path.name}' pesa {size} bytes (> {IMAGE_MAX_BYTES} = 25 MB) "
+            f"— fuera del límite del contrato",
+            None,
+        )
+
+    # Decodificabilidad COMPLETA con PIL sobre los bytes del archivo (#61):
+    # open + load(), formato que casa con la extensión.
+    try:
+        raw = path.read_bytes()
+    except OSError as error:
+        return f"no se pudo leer '{path.name}' ({error})", None
+    formato_esperado = _FORMATO_PIL_POR_EXT.get(ext_resuelta or "")
+    if formato_esperado is None:
+        return (
+            f"la extensión '{ext_resuelta}' de '{path.name}' no tiene formato "
+            f"PIL asociado — no es una imagen raster",
+            None,
+        )
+    problema = _validar_imagen_raster(raw, formato_esperado)
+    if problema is not None:
+        return problema, None
+
+    return None, ext_resuelta
+
+
+class VectorizeImageEventPayload(TaskPayloadContract):
+    """Contrato v2 de `vectorize_image_event` (ADR-010-A-001, #144): vectoriza una imagen raster = genera su embedding numérico para búsqueda semántica (nada que ver con gráficos vectoriales/SVG — raster-only). Cambio rompiente del addendum ADR-010-A (#110): la imagen ingresa por el inbox en paridad con los documentos — el cliente deposita data/inbox/<image_id>.<ext> (volumen montado por ADR-010-001 #137) y despacha SOLO con image_id (path por convención); la clave `image` (data URI) desaparece del contrato y extra="forbid" la rechaza en frontera como veneno determinista. La frontera valida sobre los bytes leídos del archivo: extensión permitida, ≤25 MB y decodificabilidad COMPLETA con PIL (oráculo #61). Puede llevar `content`: una descripción textual legible que persiste en el payload del punto y el recall devuelve en el hit (BUG-009 #84 — campo genérico de la memoria multimodal, mimetiza el contrato del evento de texto; qué texto mete y quién lo dice es del edge client del inquilino)."""
+
+    image_id: str = Field(
         ...,
-        pattern=r"^data:image/(?:jpeg|jpg|png|webp|gif|bmp);base64,[A-Za-z0-9+/]+={0,2}$",
+        pattern=IMAGE_ID_PATTERN,
         description=(
-            "Imagen raster como data URI base64 (jpeg|jpg|png|webp|gif|bmp). "
-            "Los SVG y gráficos vectoriales no son válidos: vectorizar = "
-            "generar el embedding numérico para búsqueda semántica. Sin "
-            "paths: el payload debe ser autocontenido. La imagen debe ser "
-            "decodificable y completa — se valida en el dispatch."
+            "Identificador de la imagen dentro del inbox "
+            "(data/inbox/<image_id>.<ext>). Charset restringido "
+            "^[A-Za-z0-9_-]{1,128}$: sin '/', sin '.', sin espacios — el "
+            "path traversal queda excluido por construcción y el cliente "
+            "jamás manda un path. Obligatorio. El data URI murió: los bytes "
+            "de imagen NO viajan por MCP."
+        ),
+    )
+    ext: str | None = Field(
+        None,
+        pattern=IMAGE_EXT_PATTERN,
+        description=(
+            "Extensión del archivo SIN el punto (p. ej. 'png'). Opcional: si "
+            "no se manda, el core resuelve por glob único sobre "
+            "data/inbox/<image_id>.* y falla de forma determinista si hay "
+            "ambigüedad (más de un archivo con ese image_id). Las "
+            "extensiones permitidas (.jpg/.jpeg/.png/.webp/.gif/.bmp), el "
+            "tamaño máximo y la decodificabilidad completa con PIL se "
+            "validan en la frontera del dispatch, no aquí."
         ),
     )
     content: str | None = Field(
         None,
         min_length=1,
         description=(
-            "Descripción textual legible del punto de imagen. Opcional y "
-            "retrocompatible: sin él, el payload actual valida idéntico. "
+            "Descripción textual legible del punto de imagen. Opcional. "
             "Si se registra, persiste en el payload del punto y el recall "
             "lo devuelve en el content del hit — quien describe al "
             "registrar, identifica al buscar. No se embebe ni crea punto "
@@ -198,17 +303,21 @@ class VectorizeImageEventPayload(TaskPayloadContract):
         ),
     )
 
-    @field_validator("image")
-    @classmethod
-    def _imagen_decodificable_en_frontera(cls, value: str) -> str:
-        """[DAVID, 22 oct, #61] El contrato exige imagen decodificable, no solo forma."""
-        problema = _validar_imagen_raster(value)
+    @model_validator(mode="after")
+    def _imagen_valida_en_frontera(self) -> "VectorizeImageEventPayload":
+        """[ADR-010-A-001, #144] El oráculo PIL (#61) vive ahora sobre el
+        archivo del volumen: existencia, extensión permitida, ≤25 MB y
+        decodificabilidad COMPLETA (open + load(), formato que casa con la
+        extensión). Si no se mandó 'ext', se resuelve por glob único y se
+        materializa aquí. Incumplir es fallo determinista (ImageInboxError ⊂
+        ValueError): lo que pasa el dispatch, decodifica por completo.
+        """
+        problema, ext_resuelta = _validar_imagen_inbox(self.image_id, self.ext)
         if problema is not None:
-            raise ValueError(
-                f"{problema}. Relee el archivo completo y envía su base64 "
-                f"íntegra: un fragmento truncado no es una imagen embeddeable."
-            )
-        return value
+            raise ImageInboxError(problema)
+        if self.ext is None and ext_resuelta is not None:
+            self.ext = ext_resuelta
+        return self
 
 
 class AmendMemoryPointPayload(TaskPayloadContract):
