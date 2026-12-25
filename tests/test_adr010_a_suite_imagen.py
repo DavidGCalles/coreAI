@@ -25,12 +25,13 @@ Todo hermético: inbox monkeypatheado a tmp_path, gateway y Qdrant mockeados
 test_adr010_suite_documento.py).
 """
 
-import base64
 import hashlib
+import io
 import uuid
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from PIL import Image
 from pydantic import ValidationError
 
 from src.contracts import registry as contracts_registry
@@ -44,14 +45,15 @@ from src.workers.task_router import (
 from src.repositories.vector import IMAGE_COLLECTION
 from src.workers.failure_classification import es_fallo_determinista
 
-# 1x1 JPEG real (decodifica con PIL): mismos bytes que el fixture del handler.
-VALID_IMAGE_BYTES = base64.b64decode(
-    "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0a"
-    "HBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjI"
-    "yMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAABAAEDASIAAhEBAxEB/"
-    "8QAFQABAQAAAAAAAAAAAAAAAAAAAAP/xAAUEAEAAAAAAAAAAAAAAAAAAAA/8QAFQEBAQAAAAAAAAAA"
-    "AAAAAAAAAAX/xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oADAMBAAIRAxEAPwCdABmX/9k="
-)
+def _jpeg_bytes_real() -> bytes:
+    """JPEG real generado con PIL en el módulo: fixture válido por
+    construcción (oráculo #61: ningún fixture inventado pasa ya)."""
+    buffer = io.BytesIO()
+    Image.new("RGB", (2, 2), (255, 0, 0)).save(buffer, format="JPEG")
+    return buffer.getvalue()
+
+
+VALID_IMAGE_BYTES = _jpeg_bytes_real()
 
 IMAGE_ID = "foto-suite-adr010a"
 EXT = "jpg"
