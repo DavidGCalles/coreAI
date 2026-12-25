@@ -32,10 +32,12 @@ session_id). Valida:
 
 import base64
 import hashlib
+import io
 import uuid
 
 import httpx
 import pytest
+from PIL import Image
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from src.contracts import registry as contracts_registry
@@ -50,15 +52,15 @@ from src.workers.task_router import (
 from src.repositories.vector import VectorRepository, IMAGE_COLLECTION
 from src.workers.failure_classification import es_fallo_determinista
 
-# 1x1 JPEG real (mínimo viable que decodifica con PIL): los mismos bytes que
-# el data URI del contrato v1, ahora servidos desde el archivo del inbox.
-VALID_IMAGE_BYTES = base64.b64decode(
-    "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0a"
-    "HBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjI"
-    "yMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAABAAEDASIAAhEBAxEB/"
-    "8QAFQABAQAAAAAAAAAAAAAAAAAAAAP/xAAUEAEAAAAAAAAAAAAAAAAAAAA/8QAFQEBAQAAAAAAAAAA"
-    "AAAAAAAAAAX/xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oADAMBAAIRAxEAPwCdABmX/9k="
-)
+def _jpeg_bytes_real() -> bytes:
+    """JPEG real generado con PIL en el módulo: fixture válido por
+    construcción (oráculo #61: ningún fixture inventado pasa ya)."""
+    buffer = io.BytesIO()
+    Image.new("RGB", (2, 2), (255, 0, 0)).save(buffer, format="JPEG")
+    return buffer.getvalue()
+
+
+VALID_IMAGE_BYTES = _jpeg_bytes_real()
 
 IMAGE_ID = "foto-prueba"
 EXT = "jpg"
