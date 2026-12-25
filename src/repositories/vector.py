@@ -275,6 +275,39 @@ class VectorRepository:
             payload=payload,
         )
 
+    async def find_images_by_image_id(self, image_id: str) -> "list[dict[str, Any]]":
+        """
+        Scroll en la colección de imágenes buscando puntos cuyo payload lleva
+        el image_id indicado (ADR-010-A-002, #145): la referencia de
+        trazabilidad al archivo del inbox. Devuelve los payloads de todos los
+        puntos encontrados (lista vacía si ninguno) — el llamador decide la
+        política de integridad (hash disonante = veneno determinista).
+        """
+        qdrant_filter = models.Filter(
+            must=[
+                models.FieldCondition(
+                    key="image_id",
+                    match=models.MatchValue(value=image_id),
+                )
+            ]
+        )
+        resultados: "list[dict[str, Any]]" = []
+        offset = None
+        while True:
+            puntos, offset = await self.client.scroll(
+                collection_name=IMAGE_COLLECTION,
+                scroll_filter=qdrant_filter,
+                limit=256,
+                offset=offset,
+                with_payload=True,
+                with_vectors=False,
+            )
+            for punto in puntos:
+                resultados.append(dict(punto.payload or {}))
+            if offset is None:
+                break
+        return resultados
+
     async def locate_point(self, point_id: str) -> "tuple[str, dict[str, Any]] | None":
         """
         Localiza un punto por UUID en las colecciones registradas del
