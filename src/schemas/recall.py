@@ -15,7 +15,7 @@ es el que valida en frontera qué campos aplican y cuáles son obligatorios.
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from src.contracts.registry import DOCUMENT_ID_PATTERN, _validar_imagen_raster
+from src.contracts.registry import DOCUMENT_ID_PATTERN, _validar_imagen_data_uri
 from src.contracts.search_registry import SearchType
 
 
@@ -85,8 +85,9 @@ class RecallImageRequest(BaseModel):
     @field_validator("image")
     @classmethod
     def _imagen_decodificable(cls, value: str) -> str:
-        """Validación hermana del contrato de ingesta: el mismo oráculo Pillow."""
-        problema = _validar_imagen_raster(value)
+        """Canal de CONSULTA (data URI, fuera del alcance del #144): el
+        mismo oráculo Pillow del contrato de ingesta, vía el wrapper."""
+        problema = _validar_imagen_data_uri(value)
         if problema is not None:
             raise ValueError(
                 f"{problema}. Relee el archivo completo y envía su base64 íntegra."
