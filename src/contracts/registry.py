@@ -8,6 +8,8 @@ catalog(). Regla estructural: ningún tipo es despachable sin contrato registrad
 Racional y decisiones: ADR-006 (docs/adr/006-mcp-contracts.md) y PR #52.
 """
 
+import base64
+import binascii
 import inspect
 import io
 from pathlib import Path
@@ -131,8 +133,8 @@ class ImageInboxError(ValueError):
 def _validar_imagen_raster(raw: bytes, formato_esperado: str) -> str | None:
     """Valida que los bytes lleven una imagen raster decodificable COMPLETA
     (oráculo #61: el mismo PIL que infinity_emb, así lo que pasa el dispatch
-    es embeddeable por construcción) y que el formato PIL case con la
-    extensión del archivo.
+    es embeddeable por construcción) y que el formato PIL case con el
+    formato esperado (extensión del archivo o mime de la consulta).
 
     Devuelve None si los bytes decodifican por completo; si no, un mensaje
     de diagnóstico para el error de contrato.
@@ -153,10 +155,27 @@ def _validar_imagen_raster(raw: bytes, formato_esperado: str) -> str | None:
         )
     if formato != formato_esperado:
         return (
-            f"la extensión declara {formato_esperado} pero el contenido real "
-            f"es {formato or 'desconocido'} — el archivo está mal renombrado"
+            f"lo declarado ({formato_esperado}) no casa con el contenido real "
+            f"({formato or 'desconocido'})"
         )
     return None
+
+
+def _validar_imagen_data_uri(data_uri: str) -> str | None:
+    """Oráculo PIL sobre data URI: el canal de CONSULTA, que sigue como data
+    URI (addendum ADR-010-A #110; coreai_search_image no migra a inbox en
+    #144, fuera de alcance). Decodifica el base64 y delega en
+    _validar_imagen_raster con el formato derivado del mime."""
+    cabecera, _, cuerpo = data_uri.partition(",")
+    mime = cabecera.removeprefix("data:image/").removesuffix(";base64")
+    try:
+        raw = base64.b64decode(cuerpo, validate=True)
+    except (binascii.Error, ValueError) as error:
+        return f"el cuerpo base64 no decodifica ({error}) — data URI corrupto"
+    formato_esperado = _FORMATO_PIL_POR_EXT.get(mime)
+    if formato_esperado is None:
+        return f"el mime declarado ({mime}) no tiene formato PIL asociado"
+    return _validar_imagen_raster(raw, formato_esperado)
 
 
 def _validar_imagen_inbox(
