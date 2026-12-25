@@ -14,7 +14,7 @@ from pydantic import ValidationError
 
 from src.contracts.registry import ContractNotRegisteredError, DocumentInboxError, ImageInboxError, VectorizeEventPayload
 from src.workers.failure_classification import es_fallo_determinista
-from src.workers.task_router import DocumentHashMismatchError, MemoryPointNotFoundError
+from src.workers.task_router import DocumentHashMismatchError, ImageHashMismatchError, MemoryPointNotFoundError
 
 
 def _error_de_contrato() -> ValidationError:
@@ -45,6 +45,8 @@ def _error_de_contrato() -> ValidationError:
         ImageInboxError("no hay ningún archivo 'foto-1.*' en el inbox"),
         # ADR-010-004: re-dispatch de documento con hash disonante.
         DocumentHashMismatchError("hash actual aaaa ≠ previo bbbb"),
+        # ADR-010-A-002: re-dispatch de image_id con hash disonante.
+        ImageHashMismatchError("hash actual aaaa ≠ registrado bbbb"),
     ],
     ids=[
         "value-error-catalogo",
@@ -55,6 +57,7 @@ def _error_de_contrato() -> ValidationError:
         "documento-inbox",
         "imagen-inbox",
         "hash-disonante",
+        "hash-disonante-imagen",
     ],
 )
 def test_fallo_determinista_sin_reintento(error: Exception):
